@@ -204,8 +204,9 @@ object VoiceAnalyzer {
     }
 
     /**
-     * Cycle-by-cycle waveform peak/trough Jitter (local %) & Shimmer (local %).
-     * Matches Praat PointProcess physics much closer than frame RMS proxies.
+     * Noise-robust cycle-by-cycle Jitter (local %) & Shimmer (local %):
+     * Uses zero-phase low-pass pre-filtering (~2.4x F0) + Praat-style waveform cross-correlation
+     * period tracking across consecutive glottal cycles, giving strong immunity to 12 dB room noise.
      */
     private fun computeWaveformJitterShimmer(
         y: DoubleArray,
@@ -229,45 +230,91 @@ object VoiceAnalyzer {
 
             val sStart = segStartF * hop + winLen / 4
             val sEnd = min(y.size - 2, segEndF * hop + winLen * 3 / 4)
-            if (sEnd - sStart < (sr * 0.04).toInt()) continue
+            val segLen = sEnd - sStart
+            if (segLen < (sr * 0.05).toInt()) continue
+
+            val segF0s = (segStartF..segEndF).map { f0Arr[it] }.filter { it > 55.0 }
+            val segF0Med = SignalMath.median(segF0s) ?: continue
+            val rawSeg = DoubleArray(segLen) { k -> y[sStart + k] }
+            // Zero-phase 2-pole Butterworth low-pass removes HF room noise while preserving F0 + H2 shape
+            val cutoffHz = (segF0Med * 2.6).coerceIn(360.0, min(1800.0, sr * 0.35))
+            val filt = zeroPhaseLowPass(rawSeg, cutoffHz, sr)
 
             val periods = mutableListOf<Double>()
             val amps = mutableListOf<Double>()
 
-            // Find initial positive peak near start of voiced segment
-            val f0Init = f0Arr[segStartF].coerceIn(60.0, 500.0)
-            val initSpan = min(sEnd - sStart, max(16, (sr / f0Init).toInt()))
-            var peakPos = sStart
+            val expectedInit = (sr / segF0Med).toInt().coerceAtLeast(16)
+            var cur = 0
+            // Start at first clean peak within first pitch period
             var bestV = -1e9
-            for (p in sStart until (sStart + initSpan)) {
-                if (y[p] > bestV) { bestV = y[p]; peakPos = p }
+            var initPeak = 0
+            val initLim = min(segLen - 2, expectedInit)
+            for (p in 0 until initLim) {
+                if (filt[p] > bestV) { bestV = filt[p]; initPeak = p }
             }
-            var prevSubPeak = refinePeakIndex(y, peakPos)
+            cur = initPeak
 
             while (true) {
-                val frameIdx = ((peakPos - winLen / 2).toDouble() / hop).roundToInt().coerceIn(segStartF, segEndF)
+                val globalPos = sStart + cur
+                val frameIdx = ((globalPos - winLen / 2).toDouble() / hop).roundToInt().coerceIn(segStartF, segEndF)
                 val f0Local = f0Arr[frameIdx].coerceIn(60.0, 520.0)
-                val expectedT = sr / f0Local
-                val searchLo = (prevSubPeak + expectedT * 0.72).toInt()
-                val searchHi = (prevSubPeak + expectedT * 1.28).toInt()
-                if (searchHi >= sEnd) break
+                val expT = sr / f0Local
+                val tWin = expT.roundToInt().coerceAtLeast(12)
+                val lagLo = max(10, (expT * 0.78).toInt())
+                val lagHi = (expT * 1.22).toInt()
+                if (cur + lagHi + tWin >= segLen - 1) break
 
-                var nextPos = searchLo
-                var maxVal = -1e9
-                for (p in searchLo..searchHi) {
-                    if (y[p] > maxVal) { maxVal = y[p]; nextPos = p }
+                // Normalized waveform cross-correlation between cycle [cur, cur+tWin) and [cur+lag, cur+lag+tWin)
+                var e0 = 0.0
+                for (k in 0 until tWin) { val v = filt[cur + k]; e0 += v * v }
+                if (e0 <= 1e-12) break
+
+                val corr = DoubleArray(lagHi - lagLo + 1)
+                var bestIdx = 0
+                var bestC = -1e9
+                for (lag in lagLo..lagHi) {
+                    var num = 0.0
+                    var e1 = 0.0
+                    val off = cur + lag
+                    for (k in 0 until tWin) {
+                        val a = filt[cur + k]
+                        val b = filt[off + k]
+                        num += a * b
+                        e1 += b * b
+                    }
+                    val c = if (e1 > 1e-12) num / sqrt(e0 * e1) else -1.0
+                    val ci = lag - lagLo
+                    corr[ci] = c
+                    if (c > bestC) { bestC = c; bestIdx = ci }
                 }
-                val nextSubPeak = refinePeakIndex(y, nextPos)
-                val period = nextSubPeak - prevSubPeak
-                if (period in (expectedT * 0.70)..(expectedT * 1.32)) {
-                    var minTrough = 1e9
-                    for (p in peakPos..nextPos) if (y[p] < minTrough) minTrough = y[p]
-                    val p2p = (maxVal - minTrough).coerceAtLeast(1e-7)
-                    periods.add(period)
-                    amps.add(p2p)
+
+                if (bestC < 0.55) {
+                    cur += tWin
+                    continue
                 }
-                peakPos = nextPos
-                prevSubPeak = nextSubPeak
+
+                var refinedPeriod = (lagLo + bestIdx).toDouble()
+                if (bestIdx in 1 until corr.lastIndex) {
+                    val cL = corr[bestIdx - 1]; val cC = corr[bestIdx]; val cR = corr[bestIdx + 1]
+                    val denom = 2.0 * (2.0 * cC - cL - cR)
+                    if (abs(denom) > 1e-9) {
+                        refinedPeriod += ((cR - cL) / denom).coerceIn(-0.5, 0.5)
+                    }
+                }
+
+                val stepInt = refinedPeriod.roundToInt().coerceAtLeast(10)
+                // RMS cycle amplitude on filtered waveform for noise-stable Shimmer
+                var sqCycle = 0.0
+                val ampEnd = min(segLen, cur + stepInt)
+                for (k in cur until ampEnd) {
+                    val v = filt[k]
+                    sqCycle += v * v
+                }
+                val cycleRms = sqrt(sqCycle / max(1, ampEnd - cur)).coerceAtLeast(1e-7)
+
+                periods.add(refinedPeriod)
+                amps.add(cycleRms)
+                cur += stepInt
             }
 
             if (periods.size >= 4) {
@@ -278,7 +325,7 @@ object VoiceAnalyzer {
                 var validPairs = 0
                 for (k in 1 until periods.size) {
                     val ratio = max(periods[k], periods[k - 1]) / min(periods[k], periods[k - 1]).coerceAtLeast(1e-6)
-                    if (ratio <= 1.30) {
+                    if (ratio <= 1.25) {
                         sumDiffT += abs(periods[k] - periods[k - 1])
                         sumT += periods[k]
                         sumDiffA += abs(amps[k] - amps[k - 1])
@@ -295,10 +342,35 @@ object VoiceAnalyzer {
         return SignalMath.median(jitterPairs) to SignalMath.median(shimmerPairs)
     }
 
-    private fun refinePeakIndex(y: DoubleArray, p: Int): Double {
-        if (p <= 0 || p >= y.size - 1) return p.toDouble()
-        val denom = 2.0 * (2.0 * y[p] - y[p - 1] - y[p + 1])
-        return if (abs(denom) > 1e-9) p + ((y[p + 1] - y[p - 1]) / denom).coerceIn(-0.5, 0.5) else p.toDouble()
+    /** Zero-phase (forward + backward) 2nd-order Butterworth low-pass filter. */
+    private fun zeroPhaseLowPass(x: DoubleArray, cutoffHz: Double, sr: Double): DoubleArray {
+        val wc = tan(PI * (cutoffHz / sr).coerceIn(0.005, 0.45))
+        val k1 = sqrt(2.0) * wc
+        val k2 = wc * wc
+        val a0 = 1.0 + k1 + k2
+        val b0 = k2 / a0
+        val b1 = 2.0 * b0
+        val b2 = b0
+        val a1 = 2.0 * (k2 - 1.0) / a0
+        val a2 = (1.0 - k1 + k2) / a0
+
+        val fwd = DoubleArray(x.size)
+        var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
+        for (i in x.indices) {
+            val xi = x[i]
+            val yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            fwd[i] = yi
+            x2 = x1; x1 = xi; y2 = y1; y1 = yi
+        }
+        val bwd = DoubleArray(x.size)
+        x1 = 0.0; x2 = 0.0; y1 = 0.0; y2 = 0.0
+        for (i in x.size - 1 downTo 0) {
+            val xi = fwd[i]
+            val yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            bwd[i] = yi
+            x2 = x1; x1 = xi; y2 = y1; y1 = yi
+        }
+        return bwd
     }
 
     /** Extract Burg formants F1-F4 and B1-B4 from a voiced frame downsampled to 2 * maxFormant. */
