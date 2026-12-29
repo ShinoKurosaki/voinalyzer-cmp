@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Exact 5-bar symmetrical capsule waveform logo (#949496) fitted cleanly inside Android 66dp safe zone -->
+    <!-- Bar 1: x=29.54, w=6.11, h=13.44 -> round stroke cap line -->
+    <path
+        android:strokeColor="#949496"
+        android:strokeWidth="6.11"
+        android:strokeLineCap="round"
+        android:pathData="M29.54,50.34 L29.54,57.66" />
+    <!-- Bar 2: x=41.47, w=6.76, h=27.30 -->
+    <path
+        android:strokeColor="#949496"
+        android:strokeWidth="6.76"
+        android:strokeLineCap="round"
+        android:pathData="M41.47,43.73 L41.47,64.27" />
+    <!-- Bar 3 (Center): x=54.00, w=7.58, h=44.18 -->
+    <path
+        android:strokeColor="#949496"
+        android:strokeWidth="7.58"
+        android:strokeLineCap="round"
+        android:pathData="M54.00,35.70 L54.00,72.30" />
+    <!-- Bar 4: x=66.53, w=6.76, h=27.30 -->
+    <path
+        android:strokeColor="#949496"
+        android:strokeWidth="6.76"
+        android:strokeLineCap="round"
+        android:pathData="M66.53,43.73 L66.53,64.27" />
+    <!-- Bar 5: x=78.46, w=6.11, h=13.44 -->
+    <path
+        android:strokeColor="#949496"
+        android:strokeWidth="6.11"
+        android:strokeLineCap="round"
+        android:pathData="M78.46,50.34 L78.46,57.66" />
+</vector>

@@ -1,6 +1,7 @@
 package app.voinalyzer.cmp.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,7 +17,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -234,18 +237,36 @@ fun VoinalyzerApp(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .size(28.dp)
+                                        .size(30.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .background(VoinalyzerTokens.PrimaryContainer)
-                                        .border(1.dp, VoinalyzerTokens.Outline, RoundedCornerShape(6.dp)),
+                                        .background(Color.White)
+                                        .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp)),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(
-                                        Icons.Outlined.GraphicEq,
-                                        contentDescription = null,
-                                        tint = VoinalyzerTokens.Primary,
-                                        modifier = Modifier.size(17.dp),
-                                    )
+                                    Canvas(modifier = Modifier.size(22.dp)) {
+                                        val w = size.width
+                                        val h = size.height
+                                        val barColor = Color(0xFF949496)
+                                        val specs = listOf(
+                                            Triple(0.20f, 0.085f, 0.20f),
+                                            Triple(0.35f, 0.095f, 0.42f),
+                                            Triple(0.50f, 0.105f, 0.68f),
+                                            Triple(0.65f, 0.095f, 0.42f),
+                                            Triple(0.80f, 0.085f, 0.20f),
+                                        )
+                                        for ((cxN, swN, lenN) in specs) {
+                                            val x = w * cxN
+                                            val sw = w * swN
+                                            val halfLen = (h * lenN * 0.5f - sw * 0.5f).coerceAtLeast(0.5f)
+                                            drawLine(
+                                                color = barColor,
+                                                start = Offset(x, h * 0.5f - halfLen),
+                                                end = Offset(x, h * 0.5f + halfLen),
+                                                strokeWidth = sw,
+                                                cap = StrokeCap.Round,
+                                            )
+                                        }
+                                    }
                                 }
                                 Column {
                                     Text(

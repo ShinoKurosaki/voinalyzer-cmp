@@ -1,5 +1,6 @@
 package app.voinalyzer.cmp
 
+import androidx.compose.ui.graphics.toPainter
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
@@ -8,11 +9,19 @@ import app.voinalyzer.cmp.ui.VoinalyzerApp
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
+import javax.imageio.ImageIO
 
 fun main() = application {
+    val windowIcon = runCatching {
+        Thread.currentThread().contextClassLoader
+            ?.getResourceAsStream("voinalyzer_icon.png")
+            ?.use { ImageIO.read(it)?.toPainter() }
+    }.getOrNull()
+
     Window(
         onCloseRequest = ::exitApplication,
         title = "Voinalyzer CMP — Compose Multiplatform + MD3",
+        icon = windowIcon,
         state = rememberWindowState(width = 480.dp, height = 880.dp),
     ) {
         VoinalyzerApp(
