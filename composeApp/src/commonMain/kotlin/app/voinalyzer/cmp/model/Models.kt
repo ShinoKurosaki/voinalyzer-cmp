@@ -4,6 +4,7 @@ enum class TargetProfile(val labelZh: String, val shortZh: String) {
     MTF("女性化目标区 (MTF)", "女性化"),
     ANDROGYNOUS("中性化目标区 (Androgynous)", "中性化"),
     FTM("男性化目标区 (FTM)", "男性化"),
+    CUSTOM("自定义参考声 (Custom)", "参考声"),
 }
 
 data class TargetRanges(
@@ -64,6 +65,20 @@ val DEFAULT_TARGETS: Map<TargetProfile, TargetRanges> = mapOf(
         fricativeMinHz = 3500.0,
         fricativeMaxHz = 5800.0,
     ),
+    TargetProfile.CUSTOM to TargetRanges(
+        profile = TargetProfile.CUSTOM,
+        labelZh = "自定义参考声（请导入/录制参考样本）",
+        f0MinHz = 165.0,
+        f0MaxHz = 225.0,
+        vtlMinCm = 14.0,
+        vtlMaxCm = 15.8,
+        sizeMin = 52.0,
+        sizeMax = 82.0,
+        weightMin = 24.0,
+        weightMax = 52.0,
+        fricativeMinHz = 5200.0,
+        fricativeMaxHz = 8200.0,
+    ),
 )
 
 data class QualityReport(
@@ -74,6 +89,7 @@ data class QualityReport(
     val snrDb: Double,
     val clippingRatio: Double,
     val status: String, // "good" | "warn" | "poor"
+    val vadBackend: String, // "silero_vad_onnx" | "dsp_adaptive_vad"
     val warnings: List<String>,
 )
 
@@ -93,6 +109,8 @@ data class ResonanceMetrics(
     val f4Hz: Double?,
     val b1Hz: Double?,
     val b2Hz: Double?,
+    val b3Hz: Double?,
+    val b4Hz: Double?,
     val dispersionHz: Double?,
     val vtlCm: Double?,
     val sizeScore: Double?,
@@ -160,10 +178,19 @@ data class StabilityHealthMetrics(
 data class AdvancedMetrics(
     val glottalOq: Double?,
     val glottalNaq: Double?,
+    val piriformZeroHz: Double?,
     val sharpnessAcum: Double?,
+    val modulation4HzScore: Double?,
+    val votProxyMs: Double?,
+    val breathCount: Int,
+    val breathCentroidHz: Double?,
+    val avgBreathGroupSec: Double?,
+    val uptalkRatio: Double?,
+    val clauseDropSt: Double?,
     val f2F1Ratio: Double?,
     val f3F2Ratio: Double?,
     val overallFeminineTendency: Double?,
+    val perceptualBackend: String, // "wav2vec2_age_gender_onnx" | "dsp_acoustic_composite"
     val outlierNotes: List<String>,
 )
 
@@ -200,6 +227,23 @@ data class VoiceReport(
     val stability: StabilityHealthMetrics,
     val advanced: AdvancedMetrics,
     val diagnostics: DiagnosticFeedback,
+    val savedWavPath: String? = null,
+)
+
+/** Compact persisted record for local history survival across restarts. */
+data class SavedHistoryItem(
+    val id: String,
+    val label: String,
+    val timestampMs: Long,
+    val profile: TargetProfile,
+    val f0MedianHz: Double?,
+    val vtlCm: Double?,
+    val sizeScore: Double?,
+    val weightScore: Double?,
+    val fullnessLabelZh: String,
+    val feminineTendency: Double?,
+    val pillarScores: Map<String, Double>,
+    val savedWavPath: String? = null,
 )
 
 data class LiveTelemetry(

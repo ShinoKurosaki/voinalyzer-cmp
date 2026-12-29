@@ -5,16 +5,34 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.voinalyzer.cmp.ui.VoinalyzerApp
+import java.awt.FileDialog
+import java.awt.Frame
+import java.io.File
 
 fun main() = application {
     Window(
         onCloseRequest = ::exitApplication,
-        title = "Voinalyzer — Compose Multiplatform (实验版)",
-        state = rememberWindowState(width = 460.dp, height = 860.dp),
+        title = "Voinalyzer CMP — Compose Multiplatform + MD3",
+        state = rememberWindowState(width = 480.dp, height = 880.dp),
     ) {
         VoinalyzerApp(
             platformName = "Desktop JVM",
             requestMicPermission = { onResult -> onResult(true) },
+            pickWavFile = { onPicked, onError ->
+                try {
+                    val dialog = FileDialog(null as Frame?, "选择 WAV 音频文件", FileDialog.LOAD)
+                    dialog.file = "*.wav"
+                    dialog.isVisible = true
+                    val dir = dialog.directory
+                    val file = dialog.file
+                    if (dir != null && file != null) {
+                        val f = File(dir, file)
+                        onPicked(f.name, f.readBytes())
+                    }
+                } catch (t: Throwable) {
+                    onError("读取 WAV 文件失败：${t.message ?: "未知错误"}")
+                }
+            },
         )
     }
 }

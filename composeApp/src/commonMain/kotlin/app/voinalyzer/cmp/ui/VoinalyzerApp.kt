@@ -18,7 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.voinalyzer.cmp.audio.PlatformAudioRecorder
@@ -26,11 +25,14 @@ import app.voinalyzer.cmp.audio.currentTimeMillis
 import app.voinalyzer.cmp.audio.formatOneDecimal
 import app.voinalyzer.cmp.audio.formatTwoDecimals
 import app.voinalyzer.cmp.dsp.VoiceAnalyzer
+import app.voinalyzer.cmp.io.HistoryRepository
+import app.voinalyzer.cmp.io.PlatformStorage
+import app.voinalyzer.cmp.io.WavCodec
+import app.voinalyzer.cmp.ml.PlatformOnnxEngine
 import app.voinalyzer.cmp.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class AppTab(val label: String, val icon: ImageVector) {
@@ -45,14 +47,22 @@ private enum class AppTab(val label: String, val icon: ImageVector) {
 fun VoinalyzerApp(
     platformName: String,
     requestMicPermission: ((Boolean) -> Unit) -> Unit,
+    pickWavFile: (onPicked: (String, ByteArray) -> Unit, onError: (String) -> Unit) -> Unit,
 ) {
     VoinalyzerTheme {
         val scope = rememberCoroutineScope()
         val recorder = remember { PlatformAudioRecorder() }
+        val onnxStatus = remember { PlatformOnnxEngine.getStatus() }
 
         var activeTab by remember { mutableStateOf(AppTab.LIVE) }
         var targetProfile by remember { mutableStateOf(TargetProfile.MTF) }
-        val target = DEFAULT_TARGETS.getValue(targetProfile)
+        var customTarget by remember { mutableStateOf(HistoryRepository.loadCustomTarget()) }
+
+        val target = if (targetProfile == TargetProfile.CUSTOM && customTarget != null) {
+            customTarget!!
+        } else {
+            DEFAULT_TARGETS.getValue(targetProfile)
+        }
 
         // Live monitor state
         var isLiveRunning by remember { mutableStateOf(false) }
@@ -66,64 +76,115 @@ fun VoinalyzerApp(
         var isStepRecording by remember { mutableStateOf(false) }
         val recordedSteps = remember { mutableStateMapOf<String, Pair<FloatArray, Int>>() }
 
-        // Analysis & Reports state
+        // Analysis, full in-session reports, and persisted history
         var isAnalyzing by remember { mutableStateOf(false) }
         var statusBanner by remember { mutableStateOf<String?>(null) }
         var errorBanner by remember { mutableStateOf<String?>(null) }
-        val reports = remember { mutableStateListOf<VoiceReport>() }
+        val fullReports = remember { mutableStateMapOf<String, VoiceReport>() }
+        val historyItems = remember {
+            mutableStateListOf<SavedHistoryItem>().apply {
+                addAll(HistoryRepository.loadHistory())
+            }
+        }
         var selectedReportId by remember { mutableStateOf<String?>(null) }
-        var compareAId by remember { mutableStateOf<String?>(null) }
-        var compareBId by remember { mutableStateOf<String?>(null) }
+        var compareAId by remember { mutableStateOf<String?>(historyItems.getOrNull(1)?.id) }
+        var compareBId by remember { mutableStateOf<String?>(historyItems.getOrNull(0)?.id) }
 
-        val currentReport = reports.firstOrNull { it.id == selectedReportId } ?: reports.firstOrNull()
+        val currentReport = selectedReportId?.let { fullReports[it] } ?: fullReports.values.maxByOrNull { it.timestampMs }
 
-        // Ensure recorder stops when leaving composition
         DisposableEffect(Unit) {
             onDispose {
                 if (recorder.isRecording) recorder.stop()
             }
         }
 
-        fun runOfflineAnalysis(samples: FloatArray, sr: Int, label: String) {
+        fun runOfflineAnalysis(
+            samples: FloatArray,
+            sr: Int,
+            label: String,
+            saveWav: Boolean = true,
+            asCustomReference: Boolean = false,
+        ) {
             if (isAnalyzing) return
             errorBanner = null
-            statusBanner = "正在离线执行多维声学分析..."
+            statusBanner = if (asCustomReference) "正在提取参考声学标尺..." else "正在本地离线执行多维声学分析..."
             isAnalyzing = true
             scope.launch {
                 try {
                     val report = withContext(Dispatchers.Default) {
                         val now = currentTimeMillis()
+                        val id = "rep_$now"
+                        val wavPath = if (saveWav) {
+                            PlatformStorage.saveRecordingWav(id, WavCodec.encodeMonoPcm16(samples, sr))
+                        } else null
                         VoiceAnalyzer.analyzeFull(
                             samples = samples,
                             sampleRate = sr,
-                            targetProfile = targetProfile,
+                            targetProfile = if (asCustomReference) TargetProfile.ANDROGYNOUS else targetProfile,
                             label = label,
-                            id = "rep_$now",
+                            id = id,
                             timestampMs = now,
+                            customTarget = customTarget,
+                            enableOnnx = true,
+                            savedWavPath = wavPath,
                         )
                     }
-                    reports.add(0, report)
-                    selectedReportId = report.id
-                    if (reports.size >= 2 && compareAId == null) {
-                        compareAId = reports[1].id
-                        compareBId = reports[0].id
+                    if (asCustomReference) {
+                        val refTarget = VoiceAnalyzer.buildCustomTarget(report, label.removePrefix("参考声 · "))
+                        customTarget = refTarget
+                        HistoryRepository.saveCustomTarget(refTarget)
+                        targetProfile = TargetProfile.CUSTOM
+                        statusBanner = "已建档「${refTarget.labelZh}」：F0 ${refTarget.f0MinHz.toInt()}–${refTarget.f0MaxHz.toInt()} Hz · VTL ${formatTwoDecimals(refTarget.vtlMinCm)}–${formatTwoDecimals(refTarget.vtlMaxCm)} cm"
+                    } else {
+                        fullReports[report.id] = report
+                        val item = HistoryRepository.toHistoryItem(report)
+                        historyItems.add(0, item)
+                        HistoryRepository.saveHistory(historyItems)
+                        selectedReportId = report.id
+                        if (historyItems.size >= 2) {
+                            compareBId = historyItems[0].id
+                            if (compareAId == null || compareAId == compareBId) {
+                                compareAId = historyItems[1].id
+                            }
+                        }
+                        statusBanner = null
+                        activeTab = AppTab.REPORT
                     }
-                    statusBanner = null
-                    activeTab = AppTab.REPORT
                 } catch (t: Throwable) {
                     statusBanner = null
-                    errorBanner = t.message ?: "声学分析失败，请确认录音包含清晰人声。"
+                    errorBanner = t.message ?: "声学分析失败，请确认音频包含清晰人声。"
                 } finally {
                     isAnalyzing = false
                 }
             }
         }
 
+        fun importWavAndRun(asCustomReference: Boolean) {
+            pickWavFile(
+                { fileName, bytes ->
+                    try {
+                        val decoded = WavCodec.decode(bytes)
+                        val title = if (asCustomReference) "参考声 · $fileName" else "导入 · $fileName"
+                        runOfflineAnalysis(
+                            samples = decoded.samples,
+                            sr = decoded.sampleRate,
+                            label = title,
+                            saveWav = false,
+                            asCustomReference = asCustomReference,
+                        )
+                    } catch (t: Throwable) {
+                        errorBanner = t.message ?: "WAV 解码失败。"
+                    }
+                },
+                { msg -> errorBanner = msg },
+            )
+        }
+
         fun startMicSession(recordBuffer: Boolean, onStarted: () -> Unit) {
             errorBanner = null
             requestMicPermission { granted ->
                 if (!granted) {
-                    errorBanner = "未获得麦克风权限，无法开启本地录音。你仍可在「90秒体检」页点击内置合成样本体验完整分析报告。"
+                    errorBanner = "未获得麦克风权限。你仍可在「90秒体检」页导入本地 WAV 文件或点击内置合成样本体验完整分析。"
                     return@requestMicPermission
                 }
                 recorder.start(
@@ -154,10 +215,7 @@ fun VoinalyzerApp(
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                Surface(
-                    color = VoinalyzerTokens.SurfaceLow,
-                    tonalElevation = 0.dp,
-                ) {
+                Surface(color = VoinalyzerTokens.SurfaceLow, tonalElevation = 0.dp) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -191,35 +249,26 @@ fun VoinalyzerApp(
                                 }
                                 Column {
                                     Text(
-                                        "Voinalyzer",
+                                        "Voinalyzer CMP",
                                         style = MaterialTheme.typography.titleMedium,
                                         color = VoinalyzerTokens.OnSurface,
                                     )
                                     Text(
-                                        "100% 本地离线 · $platformName CMP 实验版",
+                                        "$platformName · ${if (onnxStatus.sileroVadReady) "Silero ONNX 就绪" else "纯 DSP 离线"}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = VoinalyzerTokens.OnSurfaceVariant,
                                     )
                                 }
                             }
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = VoinalyzerTokens.SurfaceContainer,
-                                border = BorderStroke(1.dp, VoinalyzerTokens.OutlineVariant),
-                            ) {
-                                Text(
-                                    "MD3",
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = VoinalyzerTokens.Primary,
-                                )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (onnxStatus.genderModelReady) {
+                                    StatusTag("wav2vec2", VoinalyzerTokens.TertiaryContainer, VoinalyzerTokens.Tertiary)
+                                }
+                                StatusTag("MD3", VoinalyzerTokens.SurfaceContainer, VoinalyzerTokens.Primary)
                             }
                         }
 
-                        // Target selector (Material 3 SegmentedButton)
-                        SingleChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                             TargetProfile.entries.forEachIndexed { idx, prof ->
                                 SegmentedButton(
                                     selected = targetProfile == prof,
@@ -239,7 +288,7 @@ fun VoinalyzerApp(
                                     ),
                                     icon = {},
                                 ) {
-                                    Text(prof.shortZh, style = MaterialTheme.typography.labelMedium)
+                                    Text(prof.shortZh, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                                 }
                             }
                         }
@@ -247,10 +296,7 @@ fun VoinalyzerApp(
                 }
             },
             bottomBar = {
-                NavigationBar(
-                    containerColor = VoinalyzerTokens.SurfaceLow,
-                    tonalElevation = 0.dp,
-                ) {
+                NavigationBar(containerColor = VoinalyzerTokens.SurfaceLow, tonalElevation = 0.dp) {
                     AppTab.entries.forEach { tab ->
                         val selected = activeTab == tab
                         NavigationBarItem(
@@ -270,11 +316,7 @@ fun VoinalyzerApp(
                 }
             },
         ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
+            Column(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
                 HorizontalDivider(color = VoinalyzerTokens.OutlineVariant, thickness = 1.dp)
 
                 if (statusBanner != null) {
@@ -283,6 +325,7 @@ fun VoinalyzerApp(
                         container = VoinalyzerTokens.PrimaryContainer,
                         content = VoinalyzerTokens.OnPrimaryContainer,
                         showProgress = isAnalyzing,
+                        onDismiss = if (!isAnalyzing) ({ statusBanner = null }) else null,
                     )
                 }
                 if (errorBanner != null) {
@@ -309,10 +352,7 @@ fun VoinalyzerApp(
                                     isLiveRunning = false
                                     isLiveRecordingForReport = false
                                 } else {
-                                    if (isStepRecording) {
-                                        recorder.stop()
-                                        isStepRecording = false
-                                    }
+                                    if (isStepRecording) { recorder.stop(); isStepRecording = false }
                                     pitchHistory = List(72) { null }
                                     fullnessTrail = emptyList()
                                     startMicSession(recordBuffer = false) {
@@ -326,7 +366,7 @@ fun VoinalyzerApp(
                                     val (pcm, sr) = recorder.stop()
                                     isLiveRunning = false
                                     isLiveRecordingForReport = false
-                                    runOfflineAnalysis(pcm, sr, "自由录音 (${target.profile.shortZh})")
+                                    runOfflineAnalysis(pcm, sr, "自由录音 (${target.profile.shortZh})", saveWav = true)
                                 } else {
                                     if (isLiveRunning || isStepRecording) {
                                         recorder.stop()
@@ -345,31 +385,25 @@ fun VoinalyzerApp(
 
                         AppTab.GUIDED -> GuidedAssessmentScreen(
                             target = target,
+                            customTarget = customTarget,
+                            onnxStatus = onnxStatus,
                             activeStepIdx = activeStepIdx,
                             isStepRecording = isStepRecording,
                             liveTelemetry = liveTelemetry,
                             recordedSteps = recordedSteps,
                             isAnalyzing = isAnalyzing,
-                            onSelectStep = { idx ->
-                                if (!isStepRecording) activeStepIdx = idx
-                            },
+                            onSelectStep = { idx -> if (!isStepRecording) activeStepIdx = idx },
                             onToggleStepRecord = {
                                 val step = MANDARIN_90S_STEPS[activeStepIdx]
                                 if (isStepRecording) {
                                     val (pcm, sr) = recorder.stop()
                                     isStepRecording = false
-                                    if (pcm.isNotEmpty()) {
-                                        recordedSteps[step.id] = pcm to sr
-                                    }
+                                    if (pcm.isNotEmpty()) recordedSteps[step.id] = pcm to sr
                                 } else {
                                     if (isLiveRunning) {
-                                        recorder.stop()
-                                        isLiveRunning = false
-                                        isLiveRecordingForReport = false
+                                        recorder.stop(); isLiveRunning = false; isLiveRecordingForReport = false
                                     }
-                                    startMicSession(recordBuffer = true) {
-                                        isStepRecording = true
-                                    }
+                                    startMicSession(recordBuffer = true) { isStepRecording = true }
                                 }
                             },
                             onAnalyzeCombined = {
@@ -381,22 +415,21 @@ fun VoinalyzerApp(
                                 }
                                 val ordered = MANDARIN_90S_STEPS.mapNotNull { recordedSteps[it.id] }
                                 if (ordered.isEmpty()) {
-                                    errorBanner = "请先录制至少 1 个步骤，或点击下方「内置合成样本速测」。"
+                                    errorBanner = "请先录制至少 1 个步骤，或导入本地 WAV 文件 / 运行内置合成样本。"
                                 } else {
                                     val baseSr = ordered.first().second
                                     val total = ordered.sumOf { it.first.size }
                                     val merged = FloatArray(total)
                                     var off = 0
-                                    for ((buf, _) in ordered) {
-                                        buf.copyInto(merged, off)
-                                        off += buf.size
-                                    }
-                                    runOfflineAnalysis(merged, baseSr, "90秒引导体检 (${ordered.size}段)")
+                                    for ((buf, _) in ordered) { buf.copyInto(merged, off); off += buf.size }
+                                    runOfflineAnalysis(merged, baseSr, "90秒引导体检 (${ordered.size}段)", saveWav = true)
                                 }
                             },
+                            onImportWavAnalyze = { importWavAndRun(asCustomReference = false) },
+                            onImportWavReference = { importWavAndRun(asCustomReference = true) },
                             onRunSyntheticDemo = { kind, title ->
                                 val synth = VoiceAnalyzer.synthesizeTestVoice(kind, 44100)
-                                runOfflineAnalysis(synth, 44100, "演示样本 · $title")
+                                runOfflineAnalysis(synth, 44100, "演示样本 · $title", saveWav = false)
                             },
                         )
 
@@ -406,13 +439,19 @@ fun VoinalyzerApp(
                         )
 
                         AppTab.HISTORY -> HistoryCompareScreen(
-                            reports = reports,
+                            items = historyItems,
+                            fullReports = fullReports,
                             selectedReportId = selectedReportId,
                             compareAId = compareAId,
                             compareBId = compareBId,
+                            target = target,
                             onViewReport = { id ->
-                                selectedReportId = id
-                                activeTab = AppTab.REPORT
+                                if (fullReports.containsKey(id)) {
+                                    selectedReportId = id
+                                    activeTab = AppTab.REPORT
+                                } else {
+                                    statusBanner = "该历史记录为上次会话持久化的摘要，支持下方 A/B 雷达与象限对比。"
+                                }
                             },
                             onSelectCompareA = { compareAId = it },
                             onSelectCompareB = { compareBId = it },
@@ -421,6 +460,22 @@ fun VoinalyzerApp(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun StatusTag(text: String, bg: Color, fg: Color) {
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = bg,
+        border = BorderStroke(1.dp, VoinalyzerTokens.OutlineVariant),
+    ) {
+        Text(
+            text,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+        )
     }
 }
 
@@ -441,18 +496,9 @@ private fun BannerStrip(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (showProgress) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(16.dp),
-                strokeWidth = 2.dp,
-                color = content,
-            )
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = content)
         }
-        Text(
-            text = text,
-            color = content,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.weight(1f),
-        )
+        Text(text = text, color = content, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
         if (onDismiss != null) {
             Text(
                 "关闭",
@@ -476,10 +522,7 @@ private fun SectionCard(
         border = BorderStroke(1.dp, VoinalyzerTokens.OutlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium, color = VoinalyzerTokens.OnSurface)
                 if (subtitle != null) {
@@ -539,10 +582,7 @@ private fun LiveMonitorScreen(
                 title = "原生低延迟实时声学监测",
                 subtitle = "目标：${target.labelZh} · 音高 ${target.f0MinHz.toInt()}–${target.f0MaxHz.toInt()} Hz · VTL ${formatOneDecimal(target.vtlMinCm)}–${formatOneDecimal(target.vtlMaxCm)} cm",
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onToggleLive,
                         shape = RoundedCornerShape(6.dp),
@@ -565,10 +605,7 @@ private fun LiveMonitorScreen(
                         onClick = onToggleRecordReport,
                         shape = RoundedCornerShape(6.dp),
                         modifier = Modifier.weight(1f),
-                        border = BorderStroke(
-                            1.dp,
-                            if (isRecordingForReport) VoinalyzerTokens.Error else VoinalyzerTokens.Outline,
-                        ),
+                        border = BorderStroke(1.dp, if (isRecordingForReport) VoinalyzerTokens.Error else VoinalyzerTokens.Outline),
                     ) {
                         Icon(
                             if (isRecordingForReport) Icons.Outlined.StopCircle else Icons.Outlined.FiberManualRecord,
@@ -584,7 +621,6 @@ private fun LiveMonitorScreen(
                     }
                 }
 
-                // Input RMS Level Bar
                 val normLevel = ((telemetry.rmsDb + 60.0) / 56.0).coerceIn(0.0, 1.0).toFloat()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -606,18 +642,10 @@ private fun LiveMonitorScreen(
                         color = if (telemetry.clipping) VoinalyzerTokens.Error else VoinalyzerTokens.Primary,
                         trackColor = VoinalyzerTokens.SurfaceHighest,
                     )
-                    Text(
-                        "${formatOneDecimal(telemetry.rmsDb)} dB",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = VoinalyzerTokens.OnSurfaceVariant,
-                    )
+                    Text("${formatOneDecimal(telemetry.rmsDb)} dB", style = MaterialTheme.typography.labelSmall, color = VoinalyzerTokens.OnSurfaceVariant)
                 }
 
-                // 4 Live Telemetry Tiles
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MetricTile(
                         label = "实时音高 F0",
                         value = telemetry.f0Hz?.let { "${formatOneDecimal(it)} Hz" } ?: "--",
@@ -633,10 +661,7 @@ private fun LiveMonitorScreen(
                         modifier = Modifier.weight(1f),
                     )
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MetricTile(
                         label = "声音重量",
                         value = telemetry.weightScore?.let { "${it.roundToInt()}/100" } ?: "--",
@@ -658,7 +683,7 @@ private fun LiveMonitorScreen(
         item {
             SectionCard(
                 title = "实时音高轨迹（F0 曲线 + 目标阴影带）",
-                subtitle = "160ms 滑动窗口，纯 Kotlin 本地计算，不联网、不上传音频",
+                subtitle = "160ms 滑动窗口，含 Iseli-Alwan H1*-H2* 共振峰补偿，100% 本地内存直算",
             ) {
                 LivePitchCanvas(historyHz = pitchHistory, target = target)
             }
@@ -683,6 +708,8 @@ private fun LiveMonitorScreen(
 @Composable
 private fun GuidedAssessmentScreen(
     target: TargetRanges,
+    customTarget: TargetRanges?,
+    onnxStatus: app.voinalyzer.cmp.ml.OnnxStatus,
     activeStepIdx: Int,
     isStepRecording: Boolean,
     liveTelemetry: LiveTelemetry,
@@ -691,6 +718,8 @@ private fun GuidedAssessmentScreen(
     onSelectStep: (Int) -> Unit,
     onToggleStepRecord: () -> Unit,
     onAnalyzeCombined: () -> Unit,
+    onImportWavAnalyze: () -> Unit,
+    onImportWavReference: () -> Unit,
     onRunSyntheticDemo: (String, String) -> Unit,
 ) {
     val step = MANDARIN_90S_STEPS[activeStepIdx]
@@ -704,12 +733,9 @@ private fun GuidedAssessmentScreen(
         item {
             SectionCard(
                 title = "90 秒中文标准引导体检",
-                subtitle = "逐段录制单元音、滑音、短文朗读、音量抗压与即兴口语，自动合并后输出全维度评估报告",
+                subtitle = "逐段录制单元音、滑音、短文朗读、音量抗压与即兴口语，自动合并并本地持久化保存",
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     MANDARIN_90S_STEPS.forEachIndexed { idx, s ->
                         val done = recordedSteps.containsKey(s.id)
                         val selected = idx == activeStepIdx
@@ -720,28 +746,15 @@ private fun GuidedAssessmentScreen(
                                 done -> VoinalyzerTokens.TertiaryContainer
                                 else -> VoinalyzerTokens.SurfaceLow
                             },
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) VoinalyzerTokens.Primary else VoinalyzerTokens.OutlineVariant,
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onSelectStep(idx) },
+                            border = BorderStroke(1.dp, if (selected) VoinalyzerTokens.Primary else VoinalyzerTokens.OutlineVariant),
+                            modifier = Modifier.weight(1f).clickable { onSelectStep(idx) },
                         ) {
                             Column(
                                 modifier = Modifier.padding(vertical = 8.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
-                                Text(
-                                    "第${s.order}步",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) VoinalyzerTokens.OnPrimaryContainer else VoinalyzerTokens.OnSurface,
-                                )
-                                Text(
-                                    if (done) "已录" else "${s.durationSec}s",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (done) VoinalyzerTokens.Tertiary else VoinalyzerTokens.OnSurfaceVariant,
-                                )
+                                Text("第${s.order}步", style = MaterialTheme.typography.labelMedium, color = if (selected) VoinalyzerTokens.OnPrimaryContainer else VoinalyzerTokens.OnSurface)
+                                Text(if (done) "已录" else "${s.durationSec}s", style = MaterialTheme.typography.labelSmall, color = if (done) VoinalyzerTokens.Tertiary else VoinalyzerTokens.OnSurfaceVariant)
                             }
                         }
                     }
@@ -753,43 +766,20 @@ private fun GuidedAssessmentScreen(
                     border = BorderStroke(1.dp, VoinalyzerTokens.OutlineVariant),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            "${step.order}. ${step.title}（建议 ${step.durationSec} 秒）",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = VoinalyzerTokens.Primary,
-                        )
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("${step.order}. ${step.title}（建议 ${step.durationSec} 秒）", style = MaterialTheme.typography.titleSmall, color = VoinalyzerTokens.Primary)
                         Text(step.instruction, style = MaterialTheme.typography.bodySmall, color = VoinalyzerTokens.OnSurfaceVariant)
-                        Surface(
-                            shape = RoundedCornerShape(4.dp),
-                            color = VoinalyzerTokens.SurfaceContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                step.prompt,
-                                modifier = Modifier.padding(10.dp),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = VoinalyzerTokens.OnSurface,
-                            )
+                        Surface(shape = RoundedCornerShape(4.dp), color = VoinalyzerTokens.SurfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                            Text(step.prompt, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodyMedium, color = VoinalyzerTokens.OnSurface)
                         }
                         if (recorded != null) {
                             val sec = recorded.first.size.toDouble() / recorded.second
-                            Text(
-                                "本步已录制 ${formatOneDecimal(sec)} 秒（${recorded.second} Hz 原生 PCM）",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = VoinalyzerTokens.Tertiary,
-                            )
+                            Text("本步已录制 ${formatOneDecimal(sec)} 秒（${recorded.second} Hz 原生 PCM）", style = MaterialTheme.typography.labelSmall, color = VoinalyzerTokens.Tertiary)
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onToggleStepRecord,
                         shape = RoundedCornerShape(6.dp),
@@ -799,11 +789,7 @@ private fun GuidedAssessmentScreen(
                             contentColor = if (isStepRecording) VoinalyzerTokens.OnErrorContainer else VoinalyzerTokens.OnPrimaryContainer,
                         ),
                     ) {
-                        Icon(
-                            if (isStepRecording) Icons.Outlined.Stop else Icons.Outlined.Mic,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        Icon(if (isStepRecording) Icons.Outlined.Stop else Icons.Outlined.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(if (isStepRecording) "结束本步录音" else if (recorded != null) "重录本步" else "开始录制本步")
                     }
@@ -836,8 +822,46 @@ private fun GuidedAssessmentScreen(
 
         item {
             SectionCard(
+                title = "WAV 文件导入 & 自定义参考声标尺",
+                subtitle = customTarget?.let { "当前参考声：${it.labelZh}（F0 ${it.f0MinHz.toInt()}–${it.f0MaxHz.toInt()} Hz · VTL ${formatTwoDecimals(it.vtlMinCm)}–${formatTwoDecimals(it.vtlMaxCm)} cm）" }
+                    ?: "支持导入 8/16/24/32-bit PCM 或 Float WAV 文件进行离线分析，或导入理想音色建立个人专属参考区",
+            ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = onImportWavAnalyze,
+                        enabled = !isAnalyzing,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, VoinalyzerTokens.Outline),
+                    ) {
+                        Icon(Icons.Outlined.AudioFile, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导入 WAV 分析")
+                    }
+                    OutlinedButton(
+                        onClick = onImportWavReference,
+                        enabled = !isAnalyzing,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, VoinalyzerTokens.Outline),
+                    ) {
+                        Icon(Icons.Outlined.Tune, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("设为参考声标尺")
+                    }
+                }
+                Text(
+                    "ONNX 状态：Silero VAD v5 [${if (onnxStatus.sileroVadReady) "已启用" else "DSP接管"}] · wav2vec2 感知模型 [${if (onnxStatus.genderModelReady) "已启用" else "DSP接管"}]",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = VoinalyzerTokens.OnSurfaceVariant,
+                )
+            }
+        }
+
+        item {
+            SectionCard(
                 title = "内置物理合成样本速测（免麦克风验证）",
-                subtitle = "使用离线共振峰滤波合成 4 种典型嗓音状态，立即验证 Kotlin DSP 引擎与当前「${target.profile.shortZh}」目标区的完整报告",
+                subtitle = "离线合成 4 种典型嗓音状态，立即验证当前「${target.profile.shortZh}」目标区的完整报告",
             ) {
                 val demos = listOf(
                     "fem_balanced" to "女性明亮平衡样本",
@@ -847,10 +871,7 @@ private fun GuidedAssessmentScreen(
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     demos.chunked(2).forEach { pair ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             pair.forEach { (kind, label) ->
                                 OutlinedButton(
                                     onClick = { onRunSyntheticDemo(kind, label) },
@@ -883,10 +904,10 @@ private fun ReportScreen(
         ) {
             Icon(Icons.Outlined.Assessment, contentDescription = null, tint = VoinalyzerTokens.OnSurfaceVariant, modifier = Modifier.size(40.dp))
             Spacer(Modifier.height(10.dp))
-            Text("暂无分析报告", style = MaterialTheme.typography.titleMedium, color = VoinalyzerTokens.OnSurface)
+            Text("暂无本次会话分析报告", style = MaterialTheme.typography.titleMedium, color = VoinalyzerTokens.OnSurface)
             Spacer(Modifier.height(4.dp))
             Text(
-                "请先在「实时监测」录制自由语音，或在「90秒体检」完成引导录制 / 运行内置演示样本。",
+                "请先在「实时监测」录制自由语音，或在「90秒体检」完成引导录制 / 导入 WAV / 运行演示样本。",
                 style = MaterialTheme.typography.bodySmall,
                 color = VoinalyzerTokens.OnSurfaceVariant,
             )
@@ -899,7 +920,7 @@ private fun ReportScreen(
                     contentColor = VoinalyzerTokens.OnPrimaryContainer,
                 ),
             ) {
-                Text("前往 90 秒体检 / 样本速测")
+                Text("前往 90 秒体检 / WAV 导入")
             }
         }
         return
@@ -910,7 +931,6 @@ private fun ReportScreen(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Quality Gate & Overall Summary
         item {
             val qColor = when (report.quality.status) {
                 "good" -> VoinalyzerTokens.Tertiary
@@ -919,29 +939,22 @@ private fun ReportScreen(
             }
             SectionCard(
                 title = report.label,
-                subtitle = "目标：${report.target.labelZh} · 采样率 ${report.quality.sampleRateHz} Hz · 有效人声 ${formatOneDecimal(report.quality.speechDurationSec)}s / 总长 ${formatOneDecimal(report.quality.durationSec)}s · SNR ${formatOneDecimal(report.quality.snrDb)} dB",
+                subtitle = "目标：${report.target.labelZh} · ${report.quality.sampleRateHz} Hz · 有效人声 ${formatOneDecimal(report.quality.speechDurationSec)}s / ${formatOneDecimal(report.quality.durationSec)}s · SNR ${formatOneDecimal(report.quality.snrDb)} dB · VAD=${report.quality.vadBackend}",
             ) {
                 Text(report.diagnostics.summaryZh, style = MaterialTheme.typography.bodyMedium, color = VoinalyzerTokens.OnSurface)
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     MetricTile(
                         label = "录音质检",
-                        value = when (report.quality.status) {
-                            "good" -> "良好"
-                            "warn" -> "可分析"
-                            else -> "偏低"
-                        },
+                        value = when (report.quality.status) { "good" -> "良好"; "warn" -> "可分析"; else -> "偏低" },
                         hint = "带宽 ${report.quality.effectiveBandwidthHz.roundToInt()} Hz",
                         accent = qColor,
                         modifier = Modifier.weight(1f),
                     )
                     MetricTile(
-                        label = "声学女性倾向参考",
+                        label = "听觉女性倾向参考",
                         value = report.advanced.overallFeminineTendency?.let { "${it.roundToInt()}%" } ?: "--",
-                        hint = "物理 DSP 合成估计",
+                        hint = if (report.advanced.perceptualBackend == "wav2vec2_age_gender_onnx") "wav2vec2 ONNX" else "DSP 物理合成",
                         accent = VoinalyzerTokens.Primary,
                         modifier = Modifier.weight(1f),
                     )
@@ -957,7 +970,6 @@ private fun ReportScreen(
             }
         }
 
-        // Charts: Radar + Fullness + Timeline
         item {
             SectionCard(
                 title = "六大支柱参考雷达图",
@@ -989,11 +1001,10 @@ private fun ReportScreen(
             }
         }
 
-        // Dimension 1: Core Acoustics
         item {
             SectionCard(title = "一、核心声学四维（含数据解读）") {
                 DetailRow(
-                    "音高 (Pitch)",
+                    "音高 (Pitch · Viterbi DP)",
                     "中位数 ${report.pitch.f0MedianHz?.let { "${formatOneDecimal(it)} Hz" } ?: "N/A"} · P10–P90: ${report.pitch.f0P10Hz?.roundToInt() ?: "--"}–${report.pitch.f0P90Hz?.roundToInt() ?: "--"} Hz · 目标区占比 ${report.pitch.targetZoneRatio?.let { "${(it * 100).roundToInt()}%" } ?: "N/A"}",
                     report.diagnostics.metricNotes["pitch"],
                 )
@@ -1003,8 +1014,8 @@ private fun ReportScreen(
                     report.diagnostics.metricNotes["resonance"],
                 )
                 DetailRow(
-                    "声音重量 (Weight)",
-                    "重量 ${report.weight.weightScore?.let { "${formatOneDecimal(it)}/100" } ?: "N/A"} · 气声 ${report.weight.breathinessScore?.let { "${formatOneDecimal(it)}/100" } ?: "N/A"} · H1–H2=${report.weight.h1H2Db?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"} · Alpha=${report.weight.alphaRatioDb?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"} · CPPS=${report.weight.cppsDb?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"}",
+                    "声音重量 (Weight · H1*-H2*)",
+                    "重量 ${report.weight.weightScore?.let { "${formatOneDecimal(it)}/100" } ?: "N/A"} · 气声 ${report.weight.breathinessScore?.let { "${formatOneDecimal(it)}/100" } ?: "N/A"} · H1*-H2*=${report.weight.h1H2Db?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"} · Alpha=${report.weight.alphaRatioDb?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"} · HNR=${report.weight.hnrDb?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"}",
                     report.diagnostics.metricNotes["weight"],
                 )
                 DetailRow(
@@ -1015,33 +1026,36 @@ private fun ReportScreen(
             }
         }
 
-        // Dimension 2 & 3 & 4
         item {
-            SectionCard(title = "二、风格构音、稳定性与高阶声学") {
+            SectionCard(title = "二、风格构音、稳定性与高阶物理声学") {
                 DetailRow(
                     "清擦音与元音空间",
                     "清擦音 COG ${report.style.fricativeCogHz?.let { "${it.roundToInt()} Hz" } ?: "N/A"} · 近似元音空间 VSA ${report.style.vsaHz2?.let { "${it.roundToInt()} Hz²" } ?: "N/A"}",
                     report.diagnostics.metricNotes["fricative"],
                 )
                 DetailRow(
-                    "起音、中文语调与音质习惯",
-                    "起音 ${report.style.onsetAttackMs?.let { "${formatOneDecimal(it)} ms" } ?: "N/A"} · 去字调语调起伏 ${report.style.macroIntonationSdSt?.let { "${formatTwoDecimals(it)} st" } ?: "N/A"} · 气泡音 ${report.style.vocalFryRatio?.let { "${(it * 100).roundToInt()}%" } ?: "N/A"} · 鼻化度 A1–P0 ${report.style.nasalityA1P0Db?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"}",
-                    null,
+                    "起音、中文语调与分句尾音",
+                    "起音 ${report.style.onsetAttackMs?.let { "${formatOneDecimal(it)} ms" } ?: "N/A"} · 去字调起伏 ${report.style.macroIntonationSdSt?.let { "${formatTwoDecimals(it)} st" } ?: "N/A"} · 句尾轻扬 ${report.advanced.uptalkRatio?.let { "${(it * 100).roundToInt()}%" } ?: "N/A"} · 句首→尾落差 ${report.advanced.clauseDropSt?.let { "${formatOneDecimal(it)} st" } ?: "N/A"}",
+                    "气泡音 ${report.style.vocalFryRatio?.let { "${(it * 100).roundToInt()}%" } ?: "N/A"} · 鼻化度 A1–P0 ${report.style.nasalityA1P0Db?.let { "${formatOneDecimal(it)} dB" } ?: "N/A"}",
                 )
                 DetailRow(
-                    "嗓音健康与微扰",
+                    "嗓音健康与周期微扰",
                     "Jitter ${report.stability.jitterPct?.let { "${formatTwoDecimals(it)}%" } ?: "N/A"} · Shimmer ${report.stability.shimmerPct?.let { "${formatTwoDecimals(it)}%" } ?: "N/A"} · 挤压风险 ${report.stability.strainRisk.uppercase()} · 漏气风险 ${report.stability.breathinessRisk.uppercase()}",
                     report.stability.healthNotes.firstOrNull(),
                 )
                 DetailRow(
-                    "高阶物理声学 (IAIF / 带宽 / Bark)",
-                    "声门开商 OQ=${report.advanced.glottalOq?.let { formatTwoDecimals(it) } ?: "N/A"} · NAQ=${report.advanced.glottalNaq?.let { formatTwoDecimals(it) } ?: "N/A"} · 带宽 B1=${report.resonance.b1Hz?.roundToInt() ?: "--"} / B2=${report.resonance.b2Hz?.roundToInt() ?: "--"} Hz · 感知尖锐度 ${report.advanced.sharpnessAcum?.let { "${formatTwoDecimals(it)} acum" } ?: "N/A"}",
-                    report.advanced.outlierNotes.firstOrNull(),
+                    "声门逆滤波 (IAIF) 与精细声道几何",
+                    "开商 OQ=${report.advanced.glottalOq?.let { formatTwoDecimals(it) } ?: "N/A"} · NAQ=${report.advanced.glottalNaq?.let { formatTwoDecimals(it) } ?: "N/A"} · 带宽 B1=${report.resonance.b1Hz?.roundToInt() ?: "--"} / B2=${report.resonance.b2Hz?.roundToInt() ?: "--"} / B3=${report.resonance.b3Hz?.roundToInt() ?: "--"} / B4=${report.resonance.b4Hz?.roundToInt() ?: "--"} Hz",
+                    "梨状窝反共振峰零点 ${report.advanced.piriformZeroHz?.let { "${it.roundToInt()} Hz" } ?: "N/A"} · F2/F1=${report.advanced.f2F1Ratio ?: "--"} · F3/F2=${report.advanced.f3F2Ratio ?: "--"}",
+                )
+                DetailRow(
+                    "心理声学 (Bark)、呼吸群与 VOT",
+                    "感知尖锐度 ${report.advanced.sharpnessAcum?.let { "${formatTwoDecimals(it)} acum" } ?: "N/A"} · 4Hz 语流波动 ${report.advanced.modulation4HzScore?.let { "${it.roundToInt()}/100" } ?: "N/A"} · VOT 代理 ${report.advanced.votProxyMs?.let { "${it.roundToInt()} ms" } ?: "N/A"}",
+                    "换气吸气 ${report.advanced.breathCount} 次（重心 ${report.advanced.breathCentroidHz?.let { "${it.roundToInt()} Hz" } ?: "N/A"}）· 平均呼吸群 ${report.advanced.avgBreathGroupSec?.let { "${formatOneDecimal(it)}s" } ?: "N/A"}",
                 )
             }
         }
 
-        // Training Plan
         item {
             SectionCard(
                 title = "三、定制分步训练处方",
@@ -1064,24 +1078,10 @@ private fun ReportScreen(
                         border = BorderStroke(1.dp, VoinalyzerTokens.OutlineVariant),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(4.dp),
-                                    color = VoinalyzerTokens.PrimaryContainer,
-                                ) {
-                                    Text(
-                                        ex.priority,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = VoinalyzerTokens.OnPrimaryContainer,
-                                    )
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Surface(shape = RoundedCornerShape(4.dp), color = VoinalyzerTokens.PrimaryContainer) {
+                                    Text(ex.priority, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, color = VoinalyzerTokens.OnPrimaryContainer)
                                 }
                                 Text(ex.title, style = MaterialTheme.typography.titleSmall, color = VoinalyzerTokens.OnSurface)
                             }
@@ -1120,15 +1120,17 @@ private fun DetailRow(title: String, metrics: String, note: String?) {
 
 @Composable
 private fun HistoryCompareScreen(
-    reports: List<VoiceReport>,
+    items: List<SavedHistoryItem>,
+    fullReports: Map<String, VoiceReport>,
     selectedReportId: String?,
     compareAId: String?,
     compareBId: String?,
+    target: TargetRanges,
     onViewReport: (String) -> Unit,
     onSelectCompareA: (String) -> Unit,
     onSelectCompareB: (String) -> Unit,
 ) {
-    if (reports.isEmpty()) {
+    if (items.isEmpty()) {
         Column(
             modifier = Modifier.fillMaxSize().padding(24.dp),
             verticalArrangement = Arrangement.Center,
@@ -1136,99 +1138,79 @@ private fun HistoryCompareScreen(
         ) {
             Icon(Icons.AutoMirrored.Outlined.CompareArrows, contentDescription = null, tint = VoinalyzerTokens.OnSurfaceVariant, modifier = Modifier.size(38.dp))
             Spacer(Modifier.height(8.dp))
-            Text("暂无历史记录", style = MaterialTheme.typography.titleMedium, color = VoinalyzerTokens.OnSurface)
-            Text("生成 2 份及以上报告后，可在此叠加雷达图与尺寸×重量迁移箭头进行 A/B 对比。", style = MaterialTheme.typography.bodySmall, color = VoinalyzerTokens.OnSurfaceVariant)
+            Text("暂无本地历史记录", style = MaterialTheme.typography.titleMedium, color = VoinalyzerTokens.OnSurface)
+            Text("分析记录会自动持久化保存在本机，生成 2 份及以上即可在此做雷达与象限 A/B 对比。", style = MaterialTheme.typography.bodySmall, color = VoinalyzerTokens.OnSurfaceVariant)
         }
         return
     }
 
-    val repA = reports.firstOrNull { it.id == compareAId }
-    val repB = reports.firstOrNull { it.id == compareBId }
+    val itemA = items.firstOrNull { it.id == compareAId }
+    val itemB = items.firstOrNull { it.id == compareBId }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (repA != null && repB != null && repA.id != repB.id) {
+        if (itemA != null && itemB != null && itemA.id != itemB.id) {
             item {
                 SectionCard(
-                    title = "A / B 纵向进步对比",
-                    subtitle = "基准 A（紫灰）：${repA.label}  →  当前 B（板岩蓝）：${repB.label}",
+                    title = "A / B 纵向进步对比（跨会话持久化）",
+                    subtitle = "基准 A（柔灰紫）：${itemA.label}  →  当前 B（板岩蓝）：${itemB.label}",
                 ) {
-                    RadarPillarCanvas(
-                        scores = repB.diagnostics.pillarScores,
-                        compareScores = repA.diagnostics.pillarScores,
-                    )
+                    RadarPillarCanvas(scores = itemB.pillarScores, compareScores = itemA.pillarScores)
                     FullnessMatrixCanvas(
-                        sizeScore = repB.fullness.sizeScore,
-                        weightScore = repB.fullness.weightScore,
-                        target = repB.target,
-                        compareFrom = if (repA.fullness.sizeScore != null && repA.fullness.weightScore != null) {
-                            repA.fullness.sizeScore to repA.fullness.weightScore
-                        } else null,
+                        sizeScore = itemB.sizeScore,
+                        weightScore = itemB.weightScore,
+                        target = target,
+                        compareFrom = if (itemA.sizeScore != null && itemA.weightScore != null) itemA.sizeScore to itemA.weightScore else null,
                     )
-                    val df0 = if (repA.pitch.f0MedianHz != null && repB.pitch.f0MedianHz != null) repB.pitch.f0MedianHz - repA.pitch.f0MedianHz else null
-                    val dvtl = if (repA.resonance.vtlCm != null && repB.resonance.vtlCm != null) repB.resonance.vtlCm - repA.resonance.vtlCm else null
-                    val dwt = if (repA.weight.weightScore != null && repB.weight.weightScore != null) repB.weight.weightScore - repA.weight.weightScore else null
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        MetricTile(
-                            label = "F0 变化",
-                            value = df0?.let { "${if (it >= 0) "+" else ""}${formatOneDecimal(it)} Hz" } ?: "--",
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricTile(
-                            label = "VTL 变化",
-                            value = dvtl?.let { "${if (it >= 0) "+" else ""}${formatTwoDecimals(it)} cm" } ?: "--",
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricTile(
-                            label = "重量变化",
-                            value = dwt?.let { "${if (it >= 0) "+" else ""}${formatOneDecimal(it)}" } ?: "--",
-                            modifier = Modifier.weight(1f),
-                        )
+                    val df0 = if (itemA.f0MedianHz != null && itemB.f0MedianHz != null) itemB.f0MedianHz - itemA.f0MedianHz else null
+                    val dvtl = if (itemA.vtlCm != null && itemB.vtlCm != null) itemB.vtlCm - itemA.vtlCm else null
+                    val dwt = if (itemA.weightScore != null && itemB.weightScore != null) itemB.weightScore - itemA.weightScore else null
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricTile("F0 变化", df0?.let { "${if (it >= 0) "+" else ""}${formatOneDecimal(it)} Hz" } ?: "--", modifier = Modifier.weight(1f))
+                        MetricTile("VTL 变化", dvtl?.let { "${if (it >= 0) "+" else ""}${formatTwoDecimals(it)} cm" } ?: "--", modifier = Modifier.weight(1f))
+                        MetricTile("重量变化", dwt?.let { "${if (it >= 0) "+" else ""}${formatOneDecimal(it)}" } ?: "--", modifier = Modifier.weight(1f))
                     }
                 }
             }
         }
 
-        items(reports, key = { it.id }) { rep ->
+        items(items, key = { it.id }) { rep ->
             val isA = rep.id == compareAId
             val isB = rep.id == compareBId
             val isViewing = rep.id == selectedReportId
+            val hasFull = fullReports.containsKey(rep.id)
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = VoinalyzerTokens.SurfaceContainer,
                 border = BorderStroke(1.dp, if (isViewing) VoinalyzerTokens.Primary else VoinalyzerTokens.OutlineVariant),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(rep.label, style = MaterialTheme.typography.titleSmall, color = VoinalyzerTokens.OnSurface)
-                        Text(rep.target.profile.shortZh, style = MaterialTheme.typography.labelSmall, color = VoinalyzerTokens.Primary)
+                        Text(rep.profile.shortZh, style = MaterialTheme.typography.labelSmall, color = VoinalyzerTokens.Primary)
                     }
                     Text(
-                        "F0 ${rep.pitch.f0MedianHz?.let { "${formatOneDecimal(it)} Hz" } ?: "--"} · VTL ${rep.resonance.vtlCm?.let { "${formatTwoDecimals(it)} cm" } ?: "--"} · 重量 ${rep.weight.weightScore?.roundToInt() ?: "--"} · ${rep.fullness.labelZh}",
+                        "F0 ${rep.f0MedianHz?.let { "${formatOneDecimal(it)} Hz" } ?: "--"} · VTL ${rep.vtlCm?.let { "${formatTwoDecimals(it)} cm" } ?: "--"} · 重量 ${rep.weightScore?.roundToInt() ?: "--"} · ${rep.fullnessLabelZh}",
                         style = MaterialTheme.typography.bodySmall,
                         color = VoinalyzerTokens.OnSurfaceVariant,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { onViewReport(rep.id) },
-                            shape = RoundedCornerShape(6.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        ) {
-                            Text("查看报告", style = MaterialTheme.typography.labelMedium)
+                        if (hasFull) {
+                            OutlinedButton(
+                                onClick = { onViewReport(rep.id) },
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("查看报告", style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                         FilterChip(
                             selected = isA,

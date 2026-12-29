@@ -36,11 +36,13 @@ kotlin {
 
         androidMain.dependencies {
             implementation(libs.androidx.activity.compose)
+            implementation(libs.onnxruntime.android)
         }
 
         desktopMain.dependencies {
             implementation(compose.desktop.currentOs)
             implementation(libs.kotlinx.coroutines.swing)
+            implementation(libs.onnxruntime.jvm)
         }
     }
 }
@@ -53,8 +55,8 @@ android {
         applicationId = "app.voinalyzer.cmp"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.4.0-alpha1"
+        versionCode = 2
+        versionName = "0.5.0-beta1"
     }
 
     packaging {
