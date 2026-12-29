@@ -1,0 +1,29 @@
+# Gradle & Kotlin caches
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+
+# Android & Desktop artifacts
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Privacy-first: never commit recordings, models, or user data
+recordings/
+models/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.onnx
+*.db
+history.json
