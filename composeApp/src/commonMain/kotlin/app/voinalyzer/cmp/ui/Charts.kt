@@ -2,22 +2,23 @@ package app.voinalyzer.cmp.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -26,7 +27,8 @@ import app.voinalyzer.cmp.model.TimelinePoint
 import kotlin.math.*
 
 /**
- * 1. Real-time scrolling F0 pitch monitor with shaded target band.
+ * 1. Quiet Ledger Live Pitch Curve — flat tonal plate, dashed horizontal gridlines,
+ * Ink Blue smooth curve with soft area wash and subtle target band.
  */
 @Composable
 fun LivePitchCanvas(
@@ -36,118 +38,113 @@ fun LivePitchCanvas(
         .fillMaxWidth()
         .height(176.dp),
 ) {
+    val c = LedgerColors
     val measurer = rememberTextMeasurer()
-    val labelStyle = TextStyle(color = VoinalyzerTokens.OnSurfaceVariant, fontSize = 10.sp)
-    val bandLabelStyle = TextStyle(color = VoinalyzerTokens.Primary, fontSize = 10.sp)
+    val axisStyle = TextStyle(
+        color = c.inkTertiary,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        fontFeatureSettings = "tnum",
+    )
 
     Canvas(
         modifier = modifier
-            .background(VoinalyzerTokens.SurfaceLow, RoundedCornerShape(6.dp))
-            .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp))
-            .padding(8.dp)
+            .background(c.plate, RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        val leftPad = 42.dp.toPx()
+        val leftPad = 34.dp.toPx()
         val topPad = 8.dp.toPx()
-        val bottomPad = 12.dp.toPx()
-        val rightPad = 8.dp.toPx()
+        val bottomPad = 8.dp.toPx()
+        val rightPad = 6.dp.toPx()
         val w = (size.width - leftPad - rightPad).coerceAtLeast(1f)
         val h = (size.height - topPad - bottomPad).coerceAtLeast(1f)
 
         val minHz = 65.0
-        val maxHz = 360.0
-        fun yOf(hz: Double): Float {
-            val frac = ((hz.coerceIn(minHz, maxHz) - minHz) / (maxHz - minHz)).toFloat()
-            return topPad + h * (1f - frac)
-        }
+        val maxHz = 350.0
+        fun yOf(hz: Double): Float =
+            topPad + h * (1f - ((hz.coerceIn(minHz, maxHz) - minHz) / (maxHz - minHz)).toFloat())
 
-        // Grid ticks
-        val ticks = listOf(80.0, 140.0, 200.0, 260.0, 320.0)
-        for (hz in ticks) {
+        // Soft dashed horizontal hairlines (Featherline E2 chart grammar)
+        val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+        for (hz in listOf(100.0, 180.0, 260.0, 340.0)) {
             val y = yOf(hz)
-            drawLine(
-                color = VoinalyzerTokens.OutlineVariant.copy(alpha = 0.65f),
-                start = Offset(leftPad, y),
-                end = Offset(leftPad + w, y),
-                strokeWidth = 1f,
-            )
-            val txt = measurer.measure("${hz.toInt()}", labelStyle)
-            drawText(txt, topLeft = Offset(4f, y - txt.size.height / 2f))
+            drawLine(c.hairline, Offset(leftPad, y), Offset(leftPad + w, y), 1f, pathEffect = dash)
+            val txt = measurer.measure("${hz.toInt()}", axisStyle)
+            drawText(txt, topLeft = Offset(0f, y - txt.size.height / 2f))
         }
 
-        // Target shaded zone
+        // Subtle target zone tint (no loud borders)
         val yTop = yOf(target.f0MaxHz)
         val yBot = yOf(target.f0MinHz)
         drawRect(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.14f),
+            color = c.inkBlue.copy(alpha = if (c.isDark) 0.12f else 0.08f),
             topLeft = Offset(leftPad, yTop),
             size = Size(w, (yBot - yTop).coerceAtLeast(2f)),
         )
-        drawLine(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.45f),
-            start = Offset(leftPad, yTop),
-            end = Offset(leftPad + w, yTop),
-            strokeWidth = 1f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
-        )
-        drawLine(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.45f),
-            start = Offset(leftPad, yBot),
-            end = Offset(leftPad + w, yBot),
-            strokeWidth = 1f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
-        )
-        val targetTag = measurer.measure(
-            "目标 ${target.f0MinHz.toInt()}–${target.f0MaxHz.toInt()} Hz",
-            bandLabelStyle,
-        )
-        drawText(targetTag, topLeft = Offset(leftPad + w - targetTag.size.width - 4f, yTop + 3f))
 
-        // Pitch trace
         if (historyHz.size >= 2) {
-            val maxPts = historyHz.size
-            val dx = w / (maxPts - 1).coerceAtLeast(1)
-            val path = Path()
+            val dx = w / (historyHz.size - 1).coerceAtLeast(1)
+            val linePath = Path()
+            val fillPath = Path()
             var drawing = false
-            var lastPoint: Offset? = null
-            var lastInTarget = false
+            var segStartX = leftPad
+            var lastPt: Offset? = null
+            var inTarget = false
 
             for (i in historyHz.indices) {
                 val f0 = historyHz[i]
                 if (f0 == null) {
+                    if (drawing && lastPt != null) {
+                        fillPath.lineTo(lastPt.x, topPad + h)
+                        fillPath.lineTo(segStartX, topPad + h)
+                        fillPath.close()
+                    }
                     drawing = false
                     continue
                 }
                 val x = leftPad + i * dx
                 val y = yOf(f0)
                 if (!drawing) {
-                    path.moveTo(x, y)
+                    linePath.moveTo(x, y)
+                    fillPath.moveTo(x, y)
+                    segStartX = x
                     drawing = true
                 } else {
-                    path.lineTo(x, y)
+                    linePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
                 }
-                lastPoint = Offset(x, y)
-                lastInTarget = f0 in target.f0MinHz..target.f0MaxHz
+                lastPt = Offset(x, y)
+                inTarget = f0 in target.f0MinHz..target.f0MaxHz
+            }
+            if (drawing && lastPt != null) {
+                fillPath.lineTo(lastPt.x, topPad + h)
+                fillPath.lineTo(segStartX, topPad + h)
+                fillPath.close()
             }
 
             drawPath(
-                path = path,
-                color = VoinalyzerTokens.Primary,
-                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round),
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(c.inkBlue.copy(alpha = 0.16f), c.inkBlue.copy(alpha = 0.0f)),
+                    startY = topPad,
+                    endY = topPad + h,
+                ),
             )
-            lastPoint?.let { pt ->
-                drawCircle(
-                    color = if (lastInTarget) VoinalyzerTokens.Tertiary else VoinalyzerTokens.Warn,
-                    radius = 4.5.dp.toPx(),
-                    center = pt,
-                )
+            drawPath(
+                path = linePath,
+                color = c.inkBlue,
+                style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            lastPt?.let { pt ->
+                drawCircle(c.canvas, radius = 6.dp.toPx(), center = pt)
+                drawCircle(if (inTarget) c.inkBlue else c.rose, radius = 4.dp.toPx(), center = pt)
             }
         }
     }
 }
 
 /**
- * 2. 2D Fullness Matrix (X = Resonance Size/Brightness 0-100, Y = Vocal Weight 0-100).
- * Supports single dot, live trail, and A -> B comparison arrow.
+ * 2. 2D Fullness Matrix — quiet tonal canvas, diagonal balance band, Ink Blue point & Rose A->B compare.
  */
 @Composable
 fun FullnessMatrixCanvas(
@@ -158,125 +155,95 @@ fun FullnessMatrixCanvas(
     compareFrom: Pair<Double, Double>? = null,
     modifier: Modifier = Modifier
         .fillMaxWidth()
-        .height(220.dp),
+        .height(206.dp),
 ) {
+    val c = LedgerColors
     val measurer = rememberTextMeasurer()
-    val axisStyle = TextStyle(color = VoinalyzerTokens.OnSurfaceVariant, fontSize = 10.sp)
-    val quadStyle = TextStyle(color = VoinalyzerTokens.OnSurfaceVariant.copy(alpha = 0.72f), fontSize = 10.sp)
+    val quadStyle = TextStyle(color = c.inkTertiary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
 
     Canvas(
         modifier = modifier
-            .background(VoinalyzerTokens.SurfaceLow, RoundedCornerShape(6.dp))
-            .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp))
-            .padding(10.dp)
+            .background(c.plate, RoundedCornerShape(16.dp))
+            .padding(12.dp)
     ) {
-        val leftPad = 36.dp.toPx()
-        val bottomPad = 24.dp.toPx()
-        val topPad = 10.dp.toPx()
-        val rightPad = 12.dp.toPx()
+        val leftPad = 24.dp.toPx()
+        val bottomPad = 20.dp.toPx()
+        val topPad = 6.dp.toPx()
+        val rightPad = 8.dp.toPx()
         val w = (size.width - leftPad - rightPad).coerceAtLeast(1f)
         val h = (size.height - topPad - bottomPad).coerceAtLeast(1f)
 
         fun xOf(sz: Double): Float = leftPad + (sz.coerceIn(0.0, 100.0) / 100.0).toFloat() * w
         fun yOf(wt: Double): Float = topPad + (1f - (wt.coerceIn(0.0, 100.0) / 100.0).toFloat()) * h
 
-        // Subtle grid
-        for (v in listOf(0.0, 25.0, 50.0, 75.0, 100.0)) {
-            val gx = xOf(v)
-            val gy = yOf(v)
-            drawLine(VoinalyzerTokens.OutlineVariant.copy(alpha = 0.5f), Offset(gx, topPad), Offset(gx, topPad + h), 1f)
-            drawLine(VoinalyzerTokens.OutlineVariant.copy(alpha = 0.5f), Offset(leftPad, gy), Offset(leftPad + w, gy), 1f)
+        val dash = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
+        for (v in listOf(25.0, 50.0, 75.0)) {
+            drawLine(c.hairline, Offset(xOf(v), topPad), Offset(xOf(v), topPad + h), 1f, pathEffect = dash)
+            drawLine(c.hairline, Offset(leftPad, yOf(v)), Offset(leftPad + w, yOf(v)), 1f, pathEffect = dash)
         }
 
-        // Natural fullness diagonal band: weight = 84 - 0.64 * size (+/- 18)
-        val bandPath = Path().apply {
-            moveTo(xOf(0.0), yOf((84.0 + 18.0).coerceIn(0.0, 100.0)))
-            lineTo(xOf(100.0), yOf((20.0 + 18.0).coerceIn(0.0, 100.0)))
-            lineTo(xOf(100.0), yOf((20.0 - 18.0).coerceIn(0.0, 100.0)))
-            lineTo(xOf(0.0), yOf((84.0 - 18.0).coerceIn(0.0, 100.0)))
+        // Natural fullness diagonal band
+        val band = Path().apply {
+            moveTo(xOf(0.0), yOf(100.0))
+            lineTo(xOf(100.0), yOf(38.0))
+            lineTo(xOf(100.0), yOf(2.0))
+            lineTo(xOf(0.0), yOf(66.0))
             close()
         }
-        drawPath(bandPath, color = VoinalyzerTokens.Tertiary.copy(alpha = 0.10f))
-        drawLine(
-            color = VoinalyzerTokens.Tertiary.copy(alpha = 0.45f),
-            start = Offset(xOf(0.0), yOf(84.0)),
-            end = Offset(xOf(100.0), yOf(20.0)),
-            strokeWidth = 1.2f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)),
-        )
+        drawPath(band, color = c.inkBlue.copy(alpha = if (c.isDark) 0.08f else 0.06f))
 
-        // Target zone box
+        // Target zone (soft rounded tint, no harsh stroke)
         val tx0 = xOf(target.sizeMin)
         val tx1 = xOf(target.sizeMax)
         val ty0 = yOf(target.weightMax)
         val ty1 = yOf(target.weightMin)
         drawRect(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.16f),
+            color = c.inkBlue.copy(alpha = if (c.isDark) 0.20f else 0.14f),
             topLeft = Offset(tx0, ty0),
             size = Size((tx1 - tx0).coerceAtLeast(2f), (ty1 - ty0).coerceAtLeast(2f)),
         )
-        drawRect(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.55f),
-            topLeft = Offset(tx0, ty0),
-            size = Size((tx1 - tx0).coerceAtLeast(2f), (ty1 - ty0).coerceAtLeast(2f)),
-            style = Stroke(width = 1.2.dp.toPx()),
-        )
 
-        // Quadrant tags
-        drawText(measurer.measure("浑厚平衡", quadStyle), topLeft = Offset(leftPad + 6f, topPad + 6f))
-        val overTag = measurer.measure("过满 / 嗡嗡", quadStyle)
-        drawText(overTag, topLeft = Offset(leftPad + w - overTag.size.width - 6f, topPad + 6f))
-        val hollowTag = measurer.measure("空洞 / 发虚", quadStyle)
-        drawText(hollowTag, topLeft = Offset(leftPad + 6f, topPad + h - hollowTag.size.height - 6f))
-        val brightTag = measurer.measure("明亮平衡", quadStyle)
-        drawText(brightTag, topLeft = Offset(leftPad + w - brightTag.size.width - 6f, topPad + h - brightTag.size.height - 6f))
+        // Minimal corner labels
+        drawText(measurer.measure("浑厚", quadStyle), topLeft = Offset(leftPad + 6f, topPad + 4f))
+        val over = measurer.measure("过满", quadStyle)
+        drawText(over, topLeft = Offset(leftPad + w - over.size.width - 6f, topPad + 4f))
+        val hollow = measurer.measure("空洞", quadStyle)
+        drawText(hollow, topLeft = Offset(leftPad + 6f, topPad + h - hollow.size.height - 4f))
+        val bright = measurer.measure("明亮", quadStyle)
+        drawText(bright, topLeft = Offset(leftPad + w - bright.size.width - 6f, topPad + h - bright.size.height - 4f))
 
-        // Axis labels
-        val xLabel = measurer.measure("共鸣亮度 / 小空间 →", axisStyle)
-        drawText(xLabel, topLeft = Offset(leftPad + (w - xLabel.size.width) / 2f, topPad + h + 6f))
-        val yTop = measurer.measure("重", axisStyle)
-        val yBot = measurer.measure("轻", axisStyle)
-        drawText(yTop, topLeft = Offset(10f, topPad))
-        drawText(yBot, topLeft = Offset(10f, topPad + h - yBot.size.height))
+        val xAxis = measurer.measure("明亮度 →", quadStyle)
+        drawText(xAxis, topLeft = Offset(leftPad + (w - xAxis.size.width) / 2f, topPad + h + 4f))
+        drawText(measurer.measure("重", quadStyle), topLeft = Offset(2f, topPad))
+        val botY = measurer.measure("轻", quadStyle)
+        drawText(botY, topLeft = Offset(2f, topPad + h - botY.size.height))
 
-        // Trail dots
-        if (trail.isNotEmpty()) {
-            trail.forEachIndexed { idx, (s, wt) ->
-                val alpha = ((idx + 1).toFloat() / trail.size.toFloat()) * 0.6f
-                drawCircle(
-                    color = VoinalyzerTokens.Primary.copy(alpha = alpha),
-                    radius = 3.dp.toPx(),
-                    center = Offset(xOf(s), yOf(wt)),
-                )
-            }
+        // Live trail
+        trail.forEachIndexed { idx, (s, wt) ->
+            val a = ((idx + 1).toFloat() / trail.size.toFloat()) * 0.45f
+            drawCircle(c.inkBlue.copy(alpha = a), radius = 3.dp.toPx(), center = Offset(xOf(s), yOf(wt)))
         }
 
-        // Compare arrow (A -> B)
+        // Compare A -> B vector
         if (compareFrom != null && sizeScore != null && weightScore != null) {
             val pA = Offset(xOf(compareFrom.first), yOf(compareFrom.second))
             val pB = Offset(xOf(sizeScore), yOf(weightScore))
-            drawCircle(VoinalyzerTokens.Secondary, radius = 5.dp.toPx(), center = pA)
-            drawLine(
-                color = VoinalyzerTokens.Warn,
-                start = pA,
-                end = pB,
-                strokeWidth = 2.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 4f)),
-            )
+            drawLine(c.rose, pA, pB, strokeWidth = 2.dp.toPx(), pathEffect = dash)
+            drawCircle(c.rose, radius = 4.5.dp.toPx(), center = pA)
         }
 
         // Current point
         if (sizeScore != null && weightScore != null) {
             val pt = Offset(xOf(sizeScore), yOf(weightScore))
-            drawCircle(VoinalyzerTokens.Primary.copy(alpha = 0.28f), radius = 10.dp.toPx(), center = pt)
-            drawCircle(VoinalyzerTokens.Primary, radius = 5.5.dp.toPx(), center = pt)
-            drawCircle(VoinalyzerTokens.OnSurface, radius = 2.dp.toPx(), center = pt)
+            drawCircle(c.inkBlue.copy(alpha = 0.22f), radius = 10.dp.toPx(), center = pt)
+            drawCircle(c.inkBlue, radius = 5.dp.toPx(), center = pt)
+            drawCircle(c.canvas, radius = 2.dp.toPx(), center = pt)
         }
     }
 }
 
 /**
- * 3. 6-Pillar Spider Radar Chart with optional A/B overlay.
+ * 3. Quiet 6-Pillar Spider Radar — Ink Blue current, Rose baseline compare.
  */
 @Composable
 fun RadarPillarCanvas(
@@ -284,57 +251,56 @@ fun RadarPillarCanvas(
     compareScores: Map<String, Double>? = null,
     modifier: Modifier = Modifier
         .fillMaxWidth()
-        .height(226.dp),
+        .height(216.dp),
 ) {
+    val c = LedgerColors
     val measurer = rememberTextMeasurer()
-    val labelStyle = TextStyle(color = VoinalyzerTokens.OnSurfaceVariant, fontSize = 11.sp)
+    val labelStyle = TextStyle(
+        color = c.inkSecondary,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Medium,
+        fontFeatureSettings = "tnum",
+    )
 
     val axes = listOf(
         "pitch" to "音高",
-        "resonance" to "共鸣尺寸",
-        "weight" to "声音重量",
-        "style" to "语调风格",
-        "stability" to "耐力稳定",
-        "health" to "健康安全",
+        "resonance" to "共鸣",
+        "weight" to "重量",
+        "style" to "语调",
+        "stability" to "稳定",
+        "health" to "健康",
     )
 
     Canvas(
         modifier = modifier
-            .background(VoinalyzerTokens.SurfaceLow, RoundedCornerShape(6.dp))
-            .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp))
+            .background(c.plate, RoundedCornerShape(16.dp))
             .padding(8.dp)
     ) {
         val cx = size.width / 2f
         val cy = size.height / 2f
-        val radius = (min(size.width, size.height) * 0.34f).coerceAtLeast(20f)
+        val radius = (min(size.width, size.height) * 0.34f).coerceAtLeast(24f)
         val n = axes.size
 
         fun vertex(i: Int, frac: Float): Offset {
             val angle = -PI / 2.0 + i * (2.0 * PI / n)
-            return Offset(
-                cx + (radius * frac * cos(angle)).toFloat(),
-                cy + (radius * frac * sin(angle)).toFloat(),
-            )
+            return Offset(cx + (radius * frac * cos(angle)).toFloat(), cy + (radius * frac * sin(angle)).toFloat())
         }
 
-        // Concentric rings
-        for (ring in listOf(0.25f, 0.5f, 0.75f, 1.0f)) {
+        for (ring in listOf(0.33f, 0.66f, 1.0f)) {
             val p = Path()
             for (i in 0 until n) {
                 val pt = vertex(i, ring)
                 if (i == 0) p.moveTo(pt.x, pt.y) else p.lineTo(pt.x, pt.y)
             }
             p.close()
-            drawPath(p, VoinalyzerTokens.OutlineVariant.copy(alpha = 0.7f), style = Stroke(width = 1f))
+            drawPath(p, c.hairline, style = Stroke(width = 1f))
         }
 
-        // Spokes + labels
         for (i in 0 until n) {
-            val outer = vertex(i, 1f)
-            drawLine(VoinalyzerTokens.OutlineVariant.copy(alpha = 0.6f), Offset(cx, cy), outer, 1f)
+            drawLine(c.hairline, Offset(cx, cy), vertex(i, 1f), 1f)
             val lblPt = vertex(i, 1.24f)
-            val scoreVal = scores[axes[i].first]?.roundToInt() ?: 0
-            val text = measurer.measure("${axes[i].second} $scoreVal", labelStyle)
+            val v = scores[axes[i].first]?.roundToInt() ?: 0
+            val text = measurer.measure("${axes[i].second} $v", labelStyle)
             drawText(
                 text,
                 topLeft = Offset(
@@ -344,7 +310,6 @@ fun RadarPillarCanvas(
             )
         }
 
-        // Optional A baseline polygon
         if (compareScores != null) {
             val pA = Path()
             for (i in 0 until n) {
@@ -353,11 +318,10 @@ fun RadarPillarCanvas(
                 if (i == 0) pA.moveTo(pt.x, pt.y) else pA.lineTo(pt.x, pt.y)
             }
             pA.close()
-            drawPath(pA, VoinalyzerTokens.Secondary.copy(alpha = 0.18f))
-            drawPath(pA, VoinalyzerTokens.Secondary, style = Stroke(width = 1.6.dp.toPx()))
+            drawPath(pA, c.rose.copy(alpha = 0.16f))
+            drawPath(pA, c.rose, style = Stroke(width = 1.6.dp.toPx()))
         }
 
-        // Current polygon
         val pMain = Path()
         for (i in 0 until n) {
             val v = ((scores[axes[i].first] ?: 0.0) / 100.0).coerceIn(0.05, 1.0).toFloat()
@@ -365,17 +329,17 @@ fun RadarPillarCanvas(
             if (i == 0) pMain.moveTo(pt.x, pt.y) else pMain.lineTo(pt.x, pt.y)
         }
         pMain.close()
-        drawPath(pMain, VoinalyzerTokens.Primary.copy(alpha = 0.24f))
-        drawPath(pMain, VoinalyzerTokens.Primary, style = Stroke(width = 2.dp.toPx()))
+        drawPath(pMain, c.inkBlue.copy(alpha = 0.20f))
+        drawPath(pMain, c.inkBlue, style = Stroke(width = 2.dp.toPx()))
         for (i in 0 until n) {
             val v = ((scores[axes[i].first] ?: 0.0) / 100.0).coerceIn(0.05, 1.0).toFloat()
-            drawCircle(VoinalyzerTokens.Primary, radius = 3.2.dp.toPx(), center = vertex(i, v))
+            drawCircle(c.inkBlue, radius = 3.dp.toPx(), center = vertex(i, v))
         }
     }
 }
 
 /**
- * 4. Timeline drift chart (Pitch F0 & Vocal Weight across recording duration).
+ * 4. Quiet Timeline Drift Chart — F0 (Ink Blue solid) + Weight (Rose dashed).
  */
 @Composable
 fun TimelineDriftCanvas(
@@ -383,37 +347,33 @@ fun TimelineDriftCanvas(
     target: TargetRanges,
     modifier: Modifier = Modifier
         .fillMaxWidth()
-        .height(168.dp),
+        .height(160.dp),
 ) {
+    val c = LedgerColors
     val measurer = rememberTextMeasurer()
-    val labelStyle = TextStyle(color = VoinalyzerTokens.OnSurfaceVariant, fontSize = 10.sp)
+    val axisStyle = TextStyle(color = c.inkTertiary, fontSize = 11.sp, fontFeatureSettings = "tnum")
 
     if (timeline.size < 2) {
         Box(
             modifier = modifier
-                .background(VoinalyzerTokens.SurfaceLow, RoundedCornerShape(6.dp))
-                .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp))
-                .padding(12.dp)
+                .background(c.plate, RoundedCornerShape(16.dp))
+                .padding(16.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(
-                "有效时间窗较少，录制 6 秒以上连续说话可展示完整耐力漂移曲线。",
-                style = MaterialTheme.typography.bodySmall,
-                color = VoinalyzerTokens.OnSurfaceVariant,
-            )
+            Text("时长不足，无法绘制趋势", fontSize = 13.sp, color = c.inkSecondary)
         }
         return
     }
 
     Canvas(
         modifier = modifier
-            .background(VoinalyzerTokens.SurfaceLow, RoundedCornerShape(6.dp))
-            .border(1.dp, VoinalyzerTokens.OutlineVariant, RoundedCornerShape(6.dp))
-            .padding(8.dp)
+            .background(c.plate, RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        val leftPad = 38.dp.toPx()
-        val bottomPad = 20.dp.toPx()
-        val topPad = 14.dp.toPx()
-        val rightPad = 10.dp.toPx()
+        val leftPad = 34.dp.toPx()
+        val bottomPad = 18.dp.toPx()
+        val topPad = 8.dp.toPx()
+        val rightPad = 8.dp.toPx()
         val w = (size.width - leftPad - rightPad).coerceAtLeast(1f)
         val h = (size.height - topPad - bottomPad).coerceAtLeast(1f)
 
@@ -424,68 +384,40 @@ fun TimelineDriftCanvas(
         fun yF0(hz: Double): Float = topPad + (1f - ((hz.coerceIn(minHz, maxHz) - minHz) / (maxHz - minHz)).toFloat()) * h
         fun yWt(wt: Double): Float = topPad + (1f - (wt.coerceIn(0.0, 100.0) / 100.0).toFloat()) * h
 
-        // Target F0 band
-        val yT0 = yF0(target.f0MaxHz)
-        val yT1 = yF0(target.f0MinHz)
-        drawRect(
-            color = VoinalyzerTokens.Primary.copy(alpha = 0.12f),
-            topLeft = Offset(leftPad, yT0),
-            size = Size(w, (yT1 - yT0).coerceAtLeast(2f)),
-        )
-
-        // Y grid
+        val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
         for (hz in listOf(100.0, 180.0, 260.0)) {
             val y = yF0(hz)
-            drawLine(VoinalyzerTokens.OutlineVariant.copy(alpha = 0.5f), Offset(leftPad, y), Offset(leftPad + w, y), 1f)
-            val t = measurer.measure("${hz.toInt()}", labelStyle)
-            drawText(t, topLeft = Offset(4f, y - t.size.height / 2f))
+            drawLine(c.hairline, Offset(leftPad, y), Offset(leftPad + w, y), 1f, pathEffect = dash)
+            val t = measurer.measure("${hz.toInt()}", axisStyle)
+            drawText(t, topLeft = Offset(0f, y - t.size.height / 2f))
         }
 
-        // F0 polyline
+        drawRect(
+            color = c.inkBlue.copy(alpha = if (c.isDark) 0.12f else 0.08f),
+            topLeft = Offset(leftPad, yF0(target.f0MaxHz)),
+            size = Size(w, (yF0(target.f0MinHz) - yF0(target.f0MaxHz)).coerceAtLeast(2f)),
+        )
+
         val f0Path = Path()
         var started = false
         for (pt in timeline) {
             val f0 = pt.f0Hz ?: continue
-            val x = xOf(pt.timeSec)
-            val y = yF0(f0)
-            if (!started) {
-                f0Path.moveTo(x, y)
-                started = true
-            } else {
-                f0Path.lineTo(x, y)
-            }
+            val x = xOf(pt.timeSec); val y = yF0(f0)
+            if (!started) { f0Path.moveTo(x, y); started = true } else f0Path.lineTo(x, y)
         }
-        if (started) {
-            drawPath(f0Path, VoinalyzerTokens.Primary, style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round))
-        }
+        if (started) drawPath(f0Path, c.inkBlue, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
-        // Weight polyline (secondary muted rose)
         val wtPath = Path()
         var wtStarted = false
         for (pt in timeline) {
             val wt = pt.weightScore ?: continue
-            val x = xOf(pt.timeSec)
-            val y = yWt(wt)
-            if (!wtStarted) {
-                wtPath.moveTo(x, y)
-                wtStarted = true
-            } else {
-                wtPath.lineTo(x, y)
-            }
+            val x = xOf(pt.timeSec); val y = yWt(wt)
+            if (!wtStarted) { wtPath.moveTo(x, y); wtStarted = true } else wtPath.lineTo(x, y)
         }
-        if (wtStarted) {
-            drawPath(
-                wtPath,
-                VoinalyzerTokens.Secondary,
-                style = Stroke(width = 1.6.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f))),
-            )
-        }
+        if (wtStarted) drawPath(wtPath, c.rose, style = Stroke(1.6.dp.toPx(), pathEffect = dash))
 
-        // Legend & X endpoints
-        val leg = measurer.measure("实线: F0音高(Hz)  虚线: 声音重量(0-100)", labelStyle)
-        drawText(leg, topLeft = Offset(leftPad + 4f, 0f))
-        drawText(measurer.measure("0s", labelStyle), topLeft = Offset(leftPad, topPad + h + 4f))
-        val endTxt = measurer.measure("${maxT.roundToInt()}s", labelStyle)
+        drawText(measurer.measure("0s", axisStyle), topLeft = Offset(leftPad, topPad + h + 4f))
+        val endTxt = measurer.measure("${maxT.roundToInt()}s", axisStyle)
         drawText(endTxt, topLeft = Offset(leftPad + w - endTxt.size.width, topPad + h + 4f))
     }
 }

@@ -5,7 +5,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -13,108 +17,232 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Voinalyzer Material 3 Design Tokens:
- * Low-saturation cool slate-gray palette (Morandi neutral-slate, not flat black/white)
- * paired with crisp, compact small corner radii (4dp - 10dp).
+ * Featherline-inspired "The Quiet Ledger" Design System for Voinalyzer:
+ * - Two-voice accent grammar: Ink Blue (done / chosen / primary curve) & Rose (attention / compare).
+ * - No traffic lights (no loud red/green status badges); Error red is reserved strictly for actual errors.
+ * - Flat tonal plates on a quiet canvas (Canvas -> Plate -> PlateSubtle), zero outlines or shadows on scrolling content.
+ * - Strict 5-size typography scale (46 / 30 / 20 / 15 / 13sp) with tabular numerals ("tnum") and 0 CJK letter-spacing.
  */
-object VoinalyzerTokens {
-    // Low-saturation cool slate surfaces
-    val SurfaceLowest = Color(0xFF0E1115)
-    val Surface = Color(0xFF13161B)
-    val SurfaceLow = Color(0xFF181C22)
-    val SurfaceContainer = Color(0xFF1E232B)
-    val SurfaceHigh = Color(0xFF262C36)
-    val SurfaceHighest = Color(0xFF303744)
+@Immutable
+data class LedgerPalette(
+    val isDark: Boolean,
+    val canvas: Color,
+    val plate: Color,
+    val plateSubtle: Color,
+    val ink: Color,
+    val inkSecondary: Color,
+    val inkTertiary: Color,
+    val hairline: Color,
+    val inkBlue: Color,
+    val onInkBlue: Color,
+    val inkBlueSoft: Color,
+    val rose: Color,
+    val roseSoft: Color,
+    val error: Color,
+    val errorSoft: Color,
+    val navGlass: Color,
+)
 
-    // Ink / On-surface
-    val OnSurface = Color(0xFFE3E7ED)
-    val OnSurfaceVariant = Color(0xFF94A0B2)
-    val Outline = Color(0xFF4B5464)
-    val OutlineVariant = Color(0xFF323946)
+val LightLedgerPalette = LedgerPalette(
+    isDark = false,
+    canvas = Color(0xFFFAF8FE),
+    plate = Color(0xFFEDEDF6),
+    plateSubtle = Color(0xFFE1E2ED),
+    ink = Color(0xFF30323A),
+    inkSecondary = Color(0xFF5D5F68),
+    inkTertiary = Color(0xA65D5F68),
+    hairline = Color(0x4DB0B1BC),
+    inkBlue = Color(0xFF4C5E8B),
+    onInkBlue = Color(0xFFF9F8FF),
+    inkBlueSoft = Color(0x1F4C5E8B),
+    rose = Color(0xFF6B5780),
+    roseSoft = Color(0x1F6B5780),
+    error = Color(0xFFBA1A1A),
+    errorSoft = Color(0xFFFFDAD6),
+    navGlass = Color(0xF0F4F3FA),
+)
 
-    // Low-saturation functional accents (slate-blue primary, muted mauve secondary, sage ok, amber warn, coral risk)
-    val Primary = Color(0xFF9CB4CC)
-    val OnPrimary = Color(0xFF131A22)
-    val PrimaryContainer = Color(0xFF2B3746)
-    val OnPrimaryContainer = Color(0xFFDAE5F2)
+val DarkLedgerPalette = LedgerPalette(
+    isDark = true,
+    canvas = Color(0xFF0D0E12),
+    plate = Color(0xFF18191F),
+    plateSubtle = Color(0xFF23262E),
+    ink = Color(0xFFE4E5F0),
+    inkSecondary = Color(0xFFA9AAB5),
+    inkTertiary = Color(0x99A9AAB5),
+    hairline = Color(0x55454850),
+    inkBlue = Color(0xFFB3C6F9),
+    onInkBlue = Color(0xFF203055),
+    inkBlueSoft = Color(0x28B3C6F9),
+    rose = Color(0xFFD9C0F2),
+    roseSoft = Color(0x24D9C0F2),
+    error = Color(0xFFFFB4AB),
+    errorSoft = Color(0xFF4D1E1E),
+    navGlass = Color(0xF018191F),
+)
 
-    val Secondary = Color(0xFFBFA5B8)
-    val OnSecondary = Color(0xFF241922)
-    val SecondaryContainer = Color(0xFF3A3038)
-    val OnSecondaryContainer = Color(0xFFE8DCE5)
+val LocalLedgerPalette = staticCompositionLocalOf { LightLedgerPalette }
 
-    val Tertiary = Color(0xFF86BA9B)
-    val OnTertiary = Color(0xFF12261C)
-    val TertiaryContainer = Color(0xFF23382C)
-    val OnTertiaryContainer = Color(0xFFCDE6D6)
+val LedgerColors: LedgerPalette
+    @Composable get() = LocalLedgerPalette.current
 
-    val Warn = Color(0xFFD6BC88)
-    val WarnContainer = Color(0xFF383123)
-
-    val Error = Color(0xFFD68F8F)
-    val OnError = Color(0xFF2C1414)
-    val ErrorContainer = Color(0xFF3D2527)
-    val OnErrorContainer = Color(0xFFF2D6D6)
+private fun LedgerPalette.toMaterialColorScheme() = if (isDark) {
+    darkColorScheme(
+        primary = inkBlue,
+        onPrimary = onInkBlue,
+        primaryContainer = inkBlueSoft,
+        onPrimaryContainer = inkBlue,
+        secondary = inkSecondary,
+        onSecondary = canvas,
+        secondaryContainer = plateSubtle,
+        onSecondaryContainer = ink,
+        tertiary = rose,
+        onTertiary = canvas,
+        tertiaryContainer = roseSoft,
+        onTertiaryContainer = rose,
+        background = canvas,
+        onBackground = ink,
+        surface = canvas,
+        onSurface = ink,
+        surfaceVariant = plate,
+        onSurfaceVariant = inkSecondary,
+        outline = hairline,
+        outlineVariant = hairline,
+        error = error,
+        onError = canvas,
+        errorContainer = errorSoft,
+        onErrorContainer = error,
+    )
+} else {
+    lightColorScheme(
+        primary = inkBlue,
+        onPrimary = onInkBlue,
+        primaryContainer = inkBlueSoft,
+        onPrimaryContainer = inkBlue,
+        secondary = inkSecondary,
+        onSecondary = canvas,
+        secondaryContainer = plateSubtle,
+        onSecondaryContainer = ink,
+        tertiary = rose,
+        onTertiary = canvas,
+        tertiaryContainer = roseSoft,
+        onTertiaryContainer = rose,
+        background = canvas,
+        onBackground = ink,
+        surface = canvas,
+        onSurface = ink,
+        surfaceVariant = plate,
+        onSurfaceVariant = inkSecondary,
+        outline = hairline,
+        outlineVariant = hairline,
+        error = error,
+        onError = canvas,
+        errorContainer = errorSoft,
+        onErrorContainer = error,
+    )
 }
 
-private val VoinalyzerColorScheme = darkColorScheme(
-    primary = VoinalyzerTokens.Primary,
-    onPrimary = VoinalyzerTokens.OnPrimary,
-    primaryContainer = VoinalyzerTokens.PrimaryContainer,
-    onPrimaryContainer = VoinalyzerTokens.OnPrimaryContainer,
-    secondary = VoinalyzerTokens.Secondary,
-    onSecondary = VoinalyzerTokens.OnSecondary,
-    secondaryContainer = VoinalyzerTokens.SecondaryContainer,
-    onSecondaryContainer = VoinalyzerTokens.OnSecondaryContainer,
-    tertiary = VoinalyzerTokens.Tertiary,
-    onTertiary = VoinalyzerTokens.OnTertiary,
-    tertiaryContainer = VoinalyzerTokens.TertiaryContainer,
-    onTertiaryContainer = VoinalyzerTokens.OnTertiaryContainer,
-    background = VoinalyzerTokens.Surface,
-    onBackground = VoinalyzerTokens.OnSurface,
-    surface = VoinalyzerTokens.Surface,
-    onSurface = VoinalyzerTokens.OnSurface,
-    surfaceVariant = VoinalyzerTokens.SurfaceContainer,
-    onSurfaceVariant = VoinalyzerTokens.OnSurfaceVariant,
-    surfaceContainerLowest = VoinalyzerTokens.SurfaceLowest,
-    surfaceContainerLow = VoinalyzerTokens.SurfaceLow,
-    surfaceContainer = VoinalyzerTokens.SurfaceContainer,
-    surfaceContainerHigh = VoinalyzerTokens.SurfaceHigh,
-    surfaceContainerHighest = VoinalyzerTokens.SurfaceHighest,
-    outline = VoinalyzerTokens.Outline,
-    outlineVariant = VoinalyzerTokens.OutlineVariant,
-    error = VoinalyzerTokens.Error,
-    onError = VoinalyzerTokens.OnError,
-    errorContainer = VoinalyzerTokens.ErrorContainer,
-    onErrorContainer = VoinalyzerTokens.OnErrorContainer,
+/** Strict 5-size typography scale (46 / 30 / 20 / 15 / 13sp) with tabular numerals & zero CJK tracking. */
+private val LedgerTypography = Typography(
+    displayLarge = TextStyle(
+        fontSize = 46.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 52.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    displaySmall = TextStyle(
+        fontSize = 30.sp,
+        fontWeight = FontWeight.Bold,
+        lineHeight = 36.sp,
+        letterSpacing = 0.sp,
+    ),
+    titleLarge = TextStyle(
+        fontSize = 20.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 26.sp,
+        letterSpacing = 0.sp,
+    ),
+    titleMedium = TextStyle(
+        fontSize = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        lineHeight = 21.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    bodyLarge = TextStyle(
+        fontSize = 15.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 21.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    bodyMedium = TextStyle(
+        fontSize = 15.sp,
+        fontWeight = FontWeight.Normal,
+        lineHeight = 21.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    bodySmall = TextStyle(
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        lineHeight = 18.sp,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    labelLarge = TextStyle(
+        fontSize = 15.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    labelMedium = TextStyle(
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
+    labelSmall = TextStyle(
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        letterSpacing = 0.sp,
+        fontFeatureSettings = "tnum",
+    ),
 )
 
-private val VoinalyzerShapes = Shapes(
+private val LedgerShapes = Shapes(
     extraSmall = RoundedCornerShape(4.dp),
-    small = RoundedCornerShape(6.dp),
-    medium = RoundedCornerShape(8.dp),
-    large = RoundedCornerShape(8.dp),
-    extraLarge = RoundedCornerShape(10.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(24.dp),
 )
 
-private val VoinalyzerTypography = Typography(
-    titleLarge = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
-    titleMedium = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp),
-    titleSmall = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp),
-    bodyLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.Normal, lineHeight = 20.sp),
-    bodyMedium = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Normal, lineHeight = 19.sp),
-    bodySmall = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Normal, lineHeight = 17.sp),
-    labelLarge = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium),
-    labelMedium = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium),
-    labelSmall = TextStyle(fontSize = 10.sp, fontWeight = FontWeight.Medium),
-)
+/** Featherline segmented list row shape: 16dp outer corners, 4dp inner corners. */
+fun segmentedRowShape(index: Int, count: Int): RoundedCornerShape {
+    val outer = 16.dp
+    val inner = 4.dp
+    return when {
+        count <= 1 -> RoundedCornerShape(outer)
+        index == 0 -> RoundedCornerShape(topStart = outer, topEnd = outer, bottomStart = inner, bottomEnd = inner)
+        index == count - 1 -> RoundedCornerShape(topStart = inner, topEnd = inner, bottomStart = outer, bottomEnd = outer)
+        else -> RoundedCornerShape(inner)
+    }
+}
 
 @Composable
-fun VoinalyzerTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = VoinalyzerColorScheme,
-        shapes = VoinalyzerShapes,
-        typography = VoinalyzerTypography,
-        content = content,
-    )
+fun VoinalyzerTheme(
+    darkTheme: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val palette = if (darkTheme) DarkLedgerPalette else LightLedgerPalette
+    CompositionLocalProvider(LocalLedgerPalette provides palette) {
+        MaterialTheme(
+            colorScheme = palette.toMaterialColorScheme(),
+            shapes = LedgerShapes,
+            typography = LedgerTypography,
+            content = content,
+        )
+    }
 }
