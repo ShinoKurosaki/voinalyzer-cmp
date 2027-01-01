@@ -3,15 +3,12 @@ package app.voinalyzer.cmp.ml
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import android.content.Context
 import app.voinalyzer.cmp.dsp.SignalMath
 import java.io.File
 import java.nio.FloatBuffer
-import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import kotlin.math.*
 
 object AndroidContextHolder {
     @Volatile
@@ -29,7 +26,7 @@ actual object PlatformOnnxEngine {
     private var genderInName: String? = null
     private var genderOutName: String? = null
 
-    private fun modelsDir(): File? {
+    fun modelsDir(): File? {
         val ctx = AndroidContextHolder.appContext ?: return null
         val dir = File(ctx.filesDir, "models")
         if (!dir.exists()) dir.mkdirs()
@@ -41,6 +38,8 @@ actual object PlatformOnnxEngine {
         val dir = modelsDir() ?: return null
         val target = File(dir, "silero_vad.onnx")
         if (target.exists() && target.length() > 1000L) return target
+        // Respect explicit user deletion marker
+        if (File(dir, ".silero_deleted").exists()) return null
         return try {
             ctx.assets.open("models/silero_vad.onnx").use { input ->
                 target.outputStream().use { output -> input.copyTo(output) }
@@ -63,14 +62,118 @@ actual object PlatformOnnxEngine {
         return null
     }
 
+    private fun findGenderModel(): File? {
+        findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx")?.let { return it }
+        val dir = modelsDir() ?: return null
+        return dir.listFiles()?.firstOrNull {
+            it.isFile && it.name.endsWith(".onnx", ignoreCase = true) &&
+                (it.name.contains("wav2vec2", ignoreCase = true) || it.name.contains("gender", ignoreCase = true)) &&
+                it.length() > 1000L
+        }
+    }
+
+    private fun sizeMb(f: File?): Double? = f?.let { round(it.length() / (1024.0 * 1024.0) * 10.0) / 10.0 }
+
     actual fun getStatus(): OnnxStatus {
         val vadFile = findModel("silero_vad.onnx")
-        val genderFile = findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx")
+        val genderFile = findGenderModel()
         return OnnxStatus(
             sileroVadReady = vadFile != null,
+            sileroVadSizeMb = sizeMb(vadFile),
             genderModelReady = genderFile != null,
+            genderModelSizeMb = sizeMb(genderFile),
             modelDirHint = modelsDir()?.absolutePath ?: "files/models",
         )
+    }
+
+    @Synchronized
+    private fun clearSlotCache(slot: OnnxModelSlot) {
+        when (slot) {
+            OnnxModelSlot.SILERO_VAD -> {
+                runCatching { vadSession?.close() }
+                vadSession = null
+                vadPathLoaded = null
+            }
+            OnnxModelSlot.WAV2VEC2_GENDER -> {
+                runCatching { genderSession?.close() }
+                genderSession = null
+                genderPathLoaded = null
+                genderInName = null
+                genderOutName = null
+            }
+        }
+    }
+
+    private fun resolveGenderOutputName(sess: OrtSession): String? {
+        sess.outputNames.firstOrNull { it.contains("gender", ignoreCase = true) }?.let { return it }
+        for ((name, info) in sess.outputInfo) {
+            val ti = info.info as? TensorInfo ?: continue
+            val lastDim = ti.shape.lastOrNull()
+            if (lastDim == 2L || lastDim == 3L) return name
+        }
+        return null
+    }
+
+    @Synchronized
+    actual fun validateAndInstallStagedModel(slot: OnnxModelSlot, stagedFilePath: String): Result<Double> {
+        val dir = modelsDir() ?: return Result.failure(IllegalStateException("存储目录不可用"))
+        val staged = File(stagedFilePath)
+        if (!staged.exists() || staged.length() < 1024L) {
+            return Result.failure(IllegalArgumentException("模型文件为空或不存在"))
+        }
+        return try {
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(2)
+                setMemoryPatternOptimization(true)
+            }
+            env.createSession(staged.absolutePath, opts).use { testSess ->
+                when (slot) {
+                    OnnxModelSlot.SILERO_VAD -> {
+                        if (!testSess.inputNames.contains("input") || !testSess.inputNames.contains("state")) {
+                            throw IllegalArgumentException("不是有效的 Silero VAD v5 ONNX（需包含 input 与 state 节点）")
+                        }
+                    }
+                    OnnxModelSlot.WAV2VEC2_GENDER -> {
+                        if (testSess.inputNames.isEmpty() || testSess.outputNames.isEmpty()) {
+                            throw IllegalArgumentException("模型缺少有效的输入或输出节点")
+                        }
+                        if (resolveGenderOutputName(testSess) == null) {
+                            throw IllegalArgumentException("未检测到 2 维或 3 维性别输出头（支持 audEERING wav2vec2_age_gender）")
+                        }
+                    }
+                }
+            }
+            clearSlotCache(slot)
+            if (slot == OnnxModelSlot.SILERO_VAD) {
+                File(dir, ".silero_deleted").delete()
+            }
+            val dest = File(dir, slot.fileName)
+            if (dest.exists()) dest.delete()
+            if (!staged.renameTo(dest)) {
+                staged.inputStream().use { inp -> dest.outputStream().use { out -> inp.copyTo(out, 1024 * 1024) } }
+                staged.delete()
+            }
+            Result.success(sizeMb(dest) ?: 0.0)
+        } catch (t: Throwable) {
+            runCatching { staged.delete() }
+            Result.failure(IllegalArgumentException(t.message ?: "ONNX 校验失败"))
+        }
+    }
+
+    @Synchronized
+    actual fun deleteModel(slot: OnnxModelSlot): Boolean {
+        clearSlotCache(slot)
+        val dir = modelsDir() ?: return false
+        var deleted = false
+        val target = File(dir, slot.fileName)
+        if (target.exists() && target.delete()) deleted = true
+        if (slot == OnnxModelSlot.SILERO_VAD) {
+            runCatching { File(dir, ".silero_deleted").writeText("1") }
+        } else if (slot == OnnxModelSlot.WAV2VEC2_GENDER) {
+            val alt = File(dir, "wav2vec2_age_gender.onnx")
+            if (alt.exists() && alt.delete()) deleted = true
+        }
+        return deleted
     }
 
     @Synchronized
@@ -90,17 +193,18 @@ actual object PlatformOnnxEngine {
 
     @Synchronized
     private fun getOrLoadGenderSession(): Triple<OrtSession, String, String>? {
-        val f = findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx") ?: return null
+        val f = findGenderModel() ?: return null
         if (genderSession != null && genderPathLoaded == f.absolutePath && genderInName != null && genderOutName != null) {
             return Triple(genderSession!!, genderInName!!, genderOutName!!)
         }
         return try {
-            val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }
+            val opts = OrtSession.SessionOptions().apply {
+                setIntraOpNumThreads(2)
+                setMemoryPatternOptimization(true)
+            }
             val s = env.createSession(f.absolutePath, opts)
             val inName = s.inputNames.firstOrNull() ?: return null
-            val outName = s.outputNames.firstOrNull { it.contains("gender", ignoreCase = true) }
-                ?: s.outputNames.lastOrNull()
-                ?: return null
+            val outName = resolveGenderOutputName(s) ?: return null
             genderSession = s
             genderPathLoaded = f.absolutePath
             genderInName = inName

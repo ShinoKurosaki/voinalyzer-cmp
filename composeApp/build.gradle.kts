@@ -55,8 +55,8 @@ android {
         applicationId = "app.voinalyzer.cmp"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 2
-        versionName = "0.5.0-beta1"
+        versionCode = 3
+        versionName = "0.6.0-beta1"
     }
 
     packaging {

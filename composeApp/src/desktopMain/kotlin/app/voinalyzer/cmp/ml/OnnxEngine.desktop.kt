@@ -3,14 +3,11 @@ package app.voinalyzer.cmp.ml
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import app.voinalyzer.cmp.dsp.SignalMath
 import java.io.File
 import java.nio.FloatBuffer
-import kotlin.math.abs
-import kotlin.math.exp
-import kotlin.math.max
-import kotlin.math.min
-import kotlin.math.sqrt
+import kotlin.math.*
 
 actual object PlatformOnnxEngine {
     private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
@@ -22,6 +19,13 @@ actual object PlatformOnnxEngine {
     private var genderPathLoaded: String? = null
     private var genderInName: String? = null
     private var genderOutName: String? = null
+
+    private fun primaryModelsDir(): File {
+        val home = System.getProperty("user.home") ?: "."
+        val dir = File(home, ".voinalyzer/models")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
 
     private fun candidateDirs(): List<File> {
         val home = System.getProperty("user.home") ?: "."
@@ -41,15 +45,103 @@ actual object PlatformOnnxEngine {
         return null
     }
 
+    private fun findGenderModel(): File? {
+        findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx")?.let { return it }
+        for (dir in candidateDirs()) {
+            val found = dir.listFiles()?.firstOrNull {
+                it.isFile && it.name.endsWith(".onnx", ignoreCase = true) &&
+                    (it.name.contains("wav2vec2", ignoreCase = true) || it.name.contains("gender", ignoreCase = true)) &&
+                    it.length() > 1000L
+            }
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private fun sizeMb(f: File?): Double? = f?.let { round(it.length() / (1024.0 * 1024.0) * 10.0) / 10.0 }
+
     actual fun getStatus(): OnnxStatus {
         val vadFile = findModel("silero_vad.onnx")
-        val genderFile = findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx")
-        val home = System.getProperty("user.home") ?: "~"
+        val genderFile = findGenderModel()
         return OnnxStatus(
             sileroVadReady = vadFile != null,
+            sileroVadSizeMb = sizeMb(vadFile),
             genderModelReady = genderFile != null,
-            modelDirHint = File(home, ".voinalyzer/models").absolutePath,
+            genderModelSizeMb = sizeMb(genderFile),
+            modelDirHint = primaryModelsDir().absolutePath,
         )
+    }
+
+    @Synchronized
+    private fun clearSlotCache(slot: OnnxModelSlot) {
+        when (slot) {
+            OnnxModelSlot.SILERO_VAD -> {
+                runCatching { vadSession?.close() }
+                vadSession = null
+                vadPathLoaded = null
+            }
+            OnnxModelSlot.WAV2VEC2_GENDER -> {
+                runCatching { genderSession?.close() }
+                genderSession = null
+                genderPathLoaded = null
+                genderInName = null
+                genderOutName = null
+            }
+        }
+    }
+
+    @Synchronized
+    actual fun validateAndInstallStagedModel(slot: OnnxModelSlot, stagedFilePath: String): Result<Double> {
+        val staged = File(stagedFilePath)
+        if (!staged.exists() || staged.length() < 1024L) {
+            return Result.failure(IllegalArgumentException("模型文件为空或不存在"))
+        }
+        return try {
+            val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+            env.createSession(staged.absolutePath, opts).use { testSess ->
+                when (slot) {
+                    OnnxModelSlot.SILERO_VAD -> {
+                        if (!testSess.inputNames.contains("input") || !testSess.inputNames.contains("state")) {
+                            throw IllegalArgumentException("不是有效的 Silero VAD v5 ONNX（需包含 input 与 state 节点）")
+                        }
+                    }
+                    OnnxModelSlot.WAV2VEC2_GENDER -> {
+                        if (testSess.inputNames.isEmpty() || testSess.outputNames.isEmpty()) {
+                            throw IllegalArgumentException("模型缺少有效的输入或输出节点")
+                        }
+                        if (resolveGenderOutputName(testSess) == null) {
+                            throw IllegalArgumentException("未检测到 2 维或 3 维性别输出头（支持 audEERING wav2vec2_age_gender）")
+                        }
+                    }
+                }
+            }
+            clearSlotCache(slot)
+            val dest = File(primaryModelsDir(), slot.fileName)
+            if (dest.exists()) dest.delete()
+            if (!staged.renameTo(dest)) {
+                staged.inputStream().use { inp -> dest.outputStream().use { out -> inp.copyTo(out, 1024 * 1024) } }
+                staged.delete()
+            }
+            Result.success(sizeMb(dest) ?: 0.0)
+        } catch (t: Throwable) {
+            runCatching { staged.delete() }
+            Result.failure(IllegalArgumentException(t.message ?: "ONNX 校验失败"))
+        }
+    }
+
+    @Synchronized
+    actual fun deleteModel(slot: OnnxModelSlot): Boolean {
+        clearSlotCache(slot)
+        var deleted = false
+        for (dir in candidateDirs()) {
+            val target = File(dir, slot.fileName)
+            if (target.exists() && target.delete()) deleted = true
+            if (slot == OnnxModelSlot.WAV2VEC2_GENDER) {
+                val alt = File(dir, "wav2vec2_age_gender.onnx")
+                if (alt.exists() && alt.delete()) deleted = true
+            }
+        }
+        return deleted
     }
 
     @Synchronized
@@ -57,9 +149,7 @@ actual object PlatformOnnxEngine {
         val f = findModel("silero_vad.onnx") ?: return null
         if (vadSession != null && vadPathLoaded == f.absolutePath) return vadSession
         return try {
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(2)
-            }
+            val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
             val s = env.createSession(f.absolutePath, opts)
             vadSession = s
             vadPathLoaded = f.absolutePath
@@ -71,19 +161,18 @@ actual object PlatformOnnxEngine {
 
     @Synchronized
     private fun getOrLoadGenderSession(): Triple<OrtSession, String, String>? {
-        val f = findModel("wav2vec2_large_age_gender_int8.onnx", "wav2vec2_age_gender.onnx") ?: return null
+        val f = findGenderModel() ?: return null
         if (genderSession != null && genderPathLoaded == f.absolutePath && genderInName != null && genderOutName != null) {
             return Triple(genderSession!!, genderInName!!, genderOutName!!)
         }
         return try {
             val opts = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(4)
+                setMemoryPatternOptimization(true)
             }
             val s = env.createSession(f.absolutePath, opts)
             val inName = s.inputNames.firstOrNull() ?: return null
-            val outName = s.outputNames.firstOrNull { it.contains("gender", ignoreCase = true) }
-                ?: s.outputNames.lastOrNull()
-                ?: return null
+            val outName = resolveGenderOutputName(s) ?: return null
             genderSession = s
             genderPathLoaded = f.absolutePath
             genderInName = inName
@@ -117,6 +206,16 @@ actual object PlatformOnnxEngine {
     }
 }
 
+internal fun resolveGenderOutputName(sess: OrtSession): String? {
+    sess.outputNames.firstOrNull { it.contains("gender", ignoreCase = true) }?.let { return it }
+    for ((name, info) in sess.outputInfo) {
+        val ti = info.info as? TensorInfo ?: continue
+        val lastDim = ti.shape.lastOrNull()
+        if (lastDim == 2L || lastDim == 3L) return name
+    }
+    return null
+}
+
 internal fun runSileroVadV5(
     env: OrtEnvironment,
     sess: OrtSession,
@@ -134,7 +233,7 @@ internal fun runSileroVadV5(
     val chunkSize = 512
     val contextSize = 64
     var state = FloatArray(2 * 1 * 128)
-    var context = FloatArray(contextSize)
+    val context = FloatArray(contextSize)
     val probs = ArrayList<Float>(y16.size / chunkSize + 2)
 
     OnnxTensor.createTensor(env, 16000L).use { srTensor ->
@@ -148,13 +247,9 @@ internal fun runSileroVadV5(
             OnnxTensor.createTensor(env, FloatBuffer.wrap(x), longArrayOf(1L, (contextSize + chunkSize).toLong())).use { inTensor ->
                 OnnxTensor.createTensor(env, FloatBuffer.wrap(state), longArrayOf(2L, 1L, 128L)).use { stateTensor ->
                     sess.run(mapOf("input" to inTensor, "state" to stateTensor, "sr" to srTensor)).use { result ->
-                        val outVal = result[0].value
-                        val prob = extractFirstFloat(outVal)
-                        probs.add(prob)
+                        probs.add(extractFirstFloat(result[0].value))
                         val nextState = flattenFloat3D(result[1].value)
-                        if (nextState != null && nextState.size == state.size) {
-                            state = nextState
-                        }
+                        if (nextState != null && nextState.size == state.size) state = nextState
                     }
                 }
             }
@@ -165,8 +260,7 @@ internal fun runSileroVadV5(
 
     val hopSec = chunkSize.toDouble() / 16000.0
     val mask = BooleanArray(probs.size) { probs[it] > 0.40f }
-    val segments = mergeAndPadSegments(mask, hopSec, totalSec)
-    return OnnxVadResult(segments = segments, backend = "silero_vad_onnx")
+    return OnnxVadResult(segments = mergeAndPadSegments(mask, hopSec, totalSec), backend = "silero_vad_onnx")
 }
 
 internal fun runWav2Vec2Gender(
@@ -191,7 +285,7 @@ internal fun runWav2Vec2Gender(
         List(maxSlices) { i -> sliceCentersSec[(i * step).toInt().coerceIn(0, sliceCentersSec.lastIndex)] }
     } else sliceCentersSec
 
-    val halfWin = 16000 // +/- 1.0s = 2.0s slice
+    val halfWin = 16000
     val scores = mutableListOf<Pair<Double, Double>>()
     for (centerSec in chosenCenters) {
         val cIdx = (centerSec * 16000.0).toInt()
@@ -288,23 +382,16 @@ private fun mergeAndPadSegments(
     var inSeg = false
     var sIdx = 0
     for (i in mask.indices) {
-        if (mask[i] && !inSeg) {
-            inSeg = true; sIdx = i
-        } else if (!mask[i] && inSeg) {
-            inSeg = false; raw.add((sIdx * hopSec) to (i * hopSec))
-        }
+        if (mask[i] && !inSeg) { inSeg = true; sIdx = i }
+        else if (!mask[i] && inSeg) { inSeg = false; raw.add((sIdx * hopSec) to (i * hopSec)) }
     }
     if (inSeg) raw.add((sIdx * hopSec) to min(totalSec, mask.size * hopSec))
-
     val merged = mutableListOf<Pair<Double, Double>>()
     for ((s, e) in raw) {
         if (merged.isNotEmpty() && (s - merged.last().second) < minSilenceSec) {
             merged[merged.lastIndex] = merged.last().first to e
-        } else {
-            merged.add(s to e)
-        }
+        } else merged.add(s to e)
     }
-
     val result = mutableListOf<Pair<Double, Double>>()
     for ((s, e) in merged) {
         if (e - s >= minSpeechSec) {
@@ -312,9 +399,7 @@ private fun mergeAndPadSegments(
             val pe = min(totalSec, e + padSec)
             if (result.isNotEmpty() && ps <= result.last().second) {
                 result[result.lastIndex] = result.last().first to max(result.last().second, pe)
-            } else {
-                result.add(ps to pe)
-            }
+            } else result.add(ps to pe)
         }
     }
     return result

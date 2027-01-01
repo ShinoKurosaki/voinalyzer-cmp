@@ -37,5 +37,10 @@ actual object PlatformStorage {
         }.getOrNull()
     }
 
+    actual fun readFileBytes(absolutePath: String): ByteArray? {
+        val f = File(absolutePath)
+        return if (f.exists() && f.isFile) runCatching { f.readBytes() }.getOrNull() else null
+    }
+
     actual fun storageDirectoryPath(): String = rootDir()?.absolutePath ?: "files/voinalyzer_data"
 }

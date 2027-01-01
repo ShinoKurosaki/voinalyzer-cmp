@@ -33,6 +33,8 @@ import app.voinalyzer.cmp.dsp.VoiceAnalyzer
 import app.voinalyzer.cmp.io.HistoryRepository
 import app.voinalyzer.cmp.io.PlatformStorage
 import app.voinalyzer.cmp.io.WavCodec
+import app.voinalyzer.cmp.ml.OnnxModelSlot
+import app.voinalyzer.cmp.ml.PlatformOnnxEngine
 import app.voinalyzer.cmp.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,6 +53,7 @@ fun VoinalyzerApp(
     platformName: String,
     requestMicPermission: ((Boolean) -> Unit) -> Unit,
     pickWavFile: (onPicked: (String, ByteArray) -> Unit, onError: (String) -> Unit) -> Unit,
+    pickOnnxFile: (slot: OnnxModelSlot, onStaged: (String) -> Unit, onError: (String) -> Unit) -> Unit,
 ) {
     var darkTheme by remember { mutableStateOf(false) }
 
@@ -71,6 +74,9 @@ fun VoinalyzerApp(
         var targetProfile by remember { mutableStateOf(TargetProfile.MTF) }
         var customTarget by remember { mutableStateOf(HistoryRepository.loadCustomTarget()) }
         var showTargetMenu by remember { mutableStateOf(false) }
+        var showModelsDialog by remember { mutableStateOf(false) }
+        var onnxStatus by remember { mutableStateOf(PlatformOnnxEngine.getStatus()) }
+        var importingModelSlot by remember { mutableStateOf<OnnxModelSlot?>(null) }
 
         val target = if (targetProfile == TargetProfile.CUSTOM && customTarget != null) {
             customTarget!!
@@ -216,6 +222,79 @@ fun VoinalyzerApp(
             }
         }
 
+        fun reanalyzeSaved(id: String, label: String, wavPath: String) {
+            if (isAnalyzing) return
+            isAnalyzing = true
+            scope.launch {
+                try {
+                    val report = withContext(Dispatchers.Default) {
+                        val bytes = PlatformStorage.readFileBytes(wavPath)
+                            ?: throw IllegalStateException("本地录音文件不存在")
+                        val decoded = WavCodec.decode(bytes)
+                        VoiceAnalyzer.analyzeFull(
+                            samples = decoded.samples,
+                            sampleRate = decoded.sampleRate,
+                            targetProfile = targetProfile,
+                            label = label,
+                            id = id,
+                            timestampMs = currentTimeMillis(),
+                            customTarget = customTarget,
+                            enableOnnx = true,
+                            savedWavPath = wavPath,
+                        )
+                    }
+                    fullReports[id] = report
+                    val updatedItem = HistoryRepository.toHistoryItem(report)
+                    val idx = historyItems.indexOfFirst { it.id == id }
+                    if (idx >= 0) {
+                        historyItems[idx] = updatedItem
+                    } else {
+                        historyItems.add(0, updatedItem)
+                    }
+                    HistoryRepository.saveHistory(historyItems)
+                    selectedReportId = id
+                    activeTab = AppTab.REPORT
+                    toast(
+                        if (report.advanced.perceptualBackend == "wav2vec2_age_gender_onnx") {
+                            "已重新分析 (wav2vec2)"
+                        } else {
+                            "已重新分析"
+                        }
+                    )
+                } catch (t: Throwable) {
+                    toast(t.message ?: "重新分析失败")
+                } finally {
+                    isAnalyzing = false
+                }
+            }
+        }
+
+        fun importModel(slot: OnnxModelSlot) {
+            if (importingModelSlot != null) return
+            pickOnnxFile(
+                slot,
+                { stagedPath ->
+                    importingModelSlot = slot
+                    scope.launch {
+                        val res = withContext(Dispatchers.Default) {
+                            PlatformOnnxEngine.validateAndInstallStagedModel(slot, stagedPath)
+                        }
+                        onnxStatus = PlatformOnnxEngine.getStatus()
+                        importingModelSlot = null
+                        res.onSuccess { mb ->
+                            toast("已导入 ${slot.labelZh} (${formatOneDecimal(mb)} MB)")
+                        }.onFailure { err ->
+                            toast(err.message ?: "模型校验失败")
+                        }
+                    }
+                },
+                { err ->
+                    importingModelSlot = null
+                    toast(err)
+                },
+            )
+        }
+
         fun importWav(asCustomReference: Boolean) {
             pickWavFile(
                 { fileName, bytes ->
@@ -353,6 +432,18 @@ fun VoinalyzerApp(
                                     )
                                 }
                             }
+                        }
+
+                        IconButton(onClick = {
+                            onnxStatus = PlatformOnnxEngine.getStatus()
+                            showModelsDialog = true
+                        }) {
+                            Icon(
+                                Icons.Outlined.Memory,
+                                contentDescription = "模型",
+                                tint = if (onnxStatus.genderModelReady) c.inkBlue else c.inkSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
 
                         IconButton(onClick = { darkTheme = !darkTheme }) {
@@ -505,12 +596,21 @@ fun VoinalyzerApp(
 
                     AppTab.REPORT -> ReportScreen(
                         report = currentReport,
+                        isAnalyzing = isAnalyzing,
                         playingPath = playingPath,
                         isAudioPlaying = isAudioPlaying,
                         playPosSec = playPosSec,
                         playDurSec = playDurSec,
                         onTogglePlay = ::togglePlayWav,
                         onSeek = ::seekWav,
+                        onReanalyze = { rep ->
+                            val wp = rep.savedWavPath
+                            if (!wp.isNullOrBlank()) {
+                                reanalyzeSaved(rep.id, rep.label, wp)
+                            } else {
+                                toast("无关联录音文件")
+                            }
+                        },
                         onGoGuided = { activeTab = AppTab.GUIDED },
                     )
 
@@ -520,19 +620,48 @@ fun VoinalyzerApp(
                         compareAId = compareAId,
                         compareBId = compareBId,
                         target = target,
+                        isAnalyzing = isAnalyzing,
                         playingPath = playingPath,
                         isAudioPlaying = isAudioPlaying,
                         onTogglePlay = ::togglePlayWav,
+                        onReanalyze = { item ->
+                            val wp = item.savedWavPath
+                            if (!wp.isNullOrBlank()) {
+                                reanalyzeSaved(item.id, item.label, wp)
+                            } else {
+                                toast("该记录未保存本地录音")
+                            }
+                        },
                         onViewReport = { id ->
                             if (fullReports.containsKey(id)) {
                                 selectedReportId = id
                                 activeTab = AppTab.REPORT
                             } else {
-                                toast("已用于对比")
+                                val item = historyItems.firstOrNull { it.id == id }
+                                val wp = item?.savedWavPath
+                                if (item != null && !wp.isNullOrBlank()) {
+                                    reanalyzeSaved(item.id, item.label, wp)
+                                } else {
+                                    toast("已用于对比")
+                                }
                             }
                         },
                         onSelectA = { compareAId = it },
                         onSelectB = { compareBId = it },
+                    )
+                }
+
+                if (showModelsDialog) {
+                    ModelsSheetDialog(
+                        status = onnxStatus,
+                        importingSlot = importingModelSlot,
+                        onImport = ::importModel,
+                        onDelete = { slot ->
+                            PlatformOnnxEngine.deleteModel(slot)
+                            onnxStatus = PlatformOnnxEngine.getStatus()
+                            toast("已移除 ${slot.labelZh}")
+                        },
+                        onDismiss = { showModelsDialog = false },
                     )
                 }
             }
@@ -937,14 +1066,111 @@ private fun formatClock(sec: Double): String {
 }
 
 @Composable
+private fun ModelsSheetDialog(
+    status: app.voinalyzer.cmp.ml.OnnxStatus,
+    importingSlot: OnnxModelSlot?,
+    onImport: (OnnxModelSlot) -> Unit,
+    onDelete: (OnnxModelSlot) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = LedgerColors
+    AlertDialog(
+        onDismissRequest = { if (importingSlot == null) onDismiss() },
+        containerColor = c.plate,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text("本地模型", style = MaterialTheme.typography.titleLarge, color = c.ink)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val entries = listOf(
+                    Triple(
+                        OnnxModelSlot.SILERO_VAD,
+                        status.sileroVadReady,
+                        status.sileroVadSizeMb?.let { "${formatOneDecimal(it)} MB" },
+                    ),
+                    Triple(
+                        OnnxModelSlot.WAV2VEC2_GENDER,
+                        status.genderModelReady,
+                        status.genderModelSizeMb?.let { "${formatOneDecimal(it)} MB" },
+                    ),
+                )
+                entries.forEachIndexed { idx, (slot, ready, sizeLabel) ->
+                    val busy = importingSlot == slot
+                    val shape = segmentedRowShape(idx, entries.size)
+                    Surface(
+                        shape = shape,
+                        color = c.plateSubtle,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(slot.labelZh, style = MaterialTheme.typography.bodyLarge, color = c.ink)
+                                Text(
+                                    if (busy) "校验中" else if (ready) "已启用 · ${sizeLabel ?: ""}" else "未安装",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (ready) c.inkBlue else c.inkSecondary,
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onImport(slot) },
+                                    enabled = importingSlot == null,
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = c.inkBlue,
+                                        contentColor = c.onInkBlue,
+                                    ),
+                                ) {
+                                    Text(if (ready) "替换 .onnx" else "导入 .onnx", style = MaterialTheme.typography.labelMedium)
+                                }
+                                if (ready) {
+                                    Button(
+                                        onClick = { onDelete(slot) },
+                                        enabled = importingSlot == null,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = c.errorSoft,
+                                            contentColor = c.error,
+                                        ),
+                                    ) {
+                                        Text("删除", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss, enabled = importingSlot == null) {
+                Text("完成", color = c.inkBlue)
+            }
+        },
+    )
+}
+
+@Composable
 private fun ReportScreen(
     report: VoiceReport?,
+    isAnalyzing: Boolean,
     playingPath: String?,
     isAudioPlaying: Boolean,
     playPosSec: Double,
     playDurSec: Double,
     onTogglePlay: (String) -> Unit,
     onSeek: (String, Double) -> Unit,
+    onReanalyze: (VoiceReport) -> Unit,
     onGoGuided: () -> Unit,
 ) {
     val c = LedgerColors
@@ -986,9 +1212,34 @@ private fun ReportScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text("${report.label} · ${report.target.profile.shortZh}", style = MaterialTheme.typography.bodySmall, color = c.inkSecondary)
-                        Text("${formatOneDecimal(report.quality.speechDurationSec)}s", style = MaterialTheme.typography.bodySmall, color = c.inkTertiary)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("${formatOneDecimal(report.quality.speechDurationSec)}s", style = MaterialTheme.typography.bodySmall, color = c.inkTertiary)
+                            if (!report.savedWavPath.isNullOrBlank()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = c.plateSubtle,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable(enabled = !isAnalyzing) { onReanalyze(report) },
+                                ) {
+                                    Text(
+                                        if (isAnalyzing) "分析中" else "重新分析",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (isAnalyzing) c.inkTertiary else c.inkBlue,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
+                                }
+                            }
+                        }
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text("$coreScore", style = MaterialTheme.typography.displayLarge, color = c.inkBlue)
@@ -998,7 +1249,12 @@ private fun ReportScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         StatPill(report.fullness.labelZh.substringBefore(" "), highlighted = report.fullness.quadrant.startsWith("balanced"))
                         report.advanced.overallFeminineTendency?.let {
-                            StatPill("听感 ${it.roundToInt()}%")
+                            val tag = if (report.advanced.perceptualBackend == "wav2vec2_age_gender_onnx") {
+                                "听感 ${it.roundToInt()}% · wav2vec2"
+                            } else {
+                                "听感 ${it.roundToInt()}%"
+                            }
+                            StatPill(tag, highlighted = report.advanced.perceptualBackend == "wav2vec2_age_gender_onnx")
                         }
                     }
 
@@ -1156,9 +1412,11 @@ private fun HistoryScreen(
     compareAId: String?,
     compareBId: String?,
     target: TargetRanges,
+    isAnalyzing: Boolean,
     playingPath: String?,
     isAudioPlaying: Boolean,
     onTogglePlay: (String) -> Unit,
+    onReanalyze: (SavedHistoryItem) -> Unit,
     onViewReport: (String) -> Unit,
     onSelectA: (String) -> Unit,
     onSelectB: (String) -> Unit,
@@ -1243,6 +1501,23 @@ private fun HistoryScreen(
                                                 if (playingThis) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                                                 contentDescription = null,
                                                 tint = if (playingThis) c.onInkBlue else c.inkSecondary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = c.plateSubtle,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .clickable(enabled = !isAnalyzing) { onReanalyze(rep) },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                Icons.Outlined.Refresh,
+                                                contentDescription = "重新分析",
+                                                tint = if (isAnalyzing) c.inkTertiary else c.inkSecondary,
                                                 modifier = Modifier.size(16.dp),
                                             )
                                         }
