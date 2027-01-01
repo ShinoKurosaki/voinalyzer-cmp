@@ -24,6 +24,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.voinalyzer.cmp.audio.PlatformAudioPlayer
 import app.voinalyzer.cmp.audio.PlatformAudioRecorder
 import app.voinalyzer.cmp.audio.currentTimeMillis
 import app.voinalyzer.cmp.audio.formatOneDecimal
@@ -57,7 +58,14 @@ fun VoinalyzerApp(
         val c = LedgerColors
         val scope = rememberCoroutineScope()
         val recorder = remember { PlatformAudioRecorder() }
+        val audioPlayer = remember { PlatformAudioPlayer() }
         val snackbarHostState = remember { SnackbarHostState() }
+
+        // Playback state
+        var playingPath by remember { mutableStateOf<String?>(null) }
+        var isAudioPlaying by remember { mutableStateOf(false) }
+        var playPosSec by remember { mutableStateOf(0.0) }
+        var playDurSec by remember { mutableStateOf(0.0) }
 
         var activeTab by remember { mutableStateOf(AppTab.LIVE) }
         var targetProfile by remember { mutableStateOf(TargetProfile.MTF) }
@@ -95,13 +103,62 @@ fun VoinalyzerApp(
         val currentReport = selectedReportId?.let { fullReports[it] } ?: fullReports.values.maxByOrNull { it.timestampMs }
 
         DisposableEffect(Unit) {
-            onDispose { if (recorder.isRecording) recorder.stop() }
+            onDispose {
+                if (recorder.isRecording) recorder.stop()
+                audioPlayer.release()
+            }
         }
 
         fun toast(msg: String) {
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+            }
+        }
+
+        fun togglePlayWav(wavPath: String) {
+            if (playingPath == wavPath) {
+                if (isAudioPlaying) {
+                    audioPlayer.pause()
+                    isAudioPlaying = false
+                } else {
+                    audioPlayer.resume()
+                    isAudioPlaying = true
+                }
+            } else {
+                playingPath = wavPath
+                playPosSec = 0.0
+                playDurSec = 0.0
+                isAudioPlaying = true
+                audioPlayer.play(
+                    wavPath = wavPath,
+                    onProgress = { pos, dur ->
+                        scope.launch(Dispatchers.Main) {
+                            playPosSec = pos
+                            playDurSec = dur
+                        }
+                    },
+                    onComplete = {
+                        scope.launch(Dispatchers.Main) {
+                            isAudioPlaying = false
+                            playPosSec = 0.0
+                        }
+                    },
+                    onError = { err ->
+                        scope.launch(Dispatchers.Main) {
+                            isAudioPlaying = false
+                            playingPath = null
+                            toast(err)
+                        }
+                    },
+                )
+            }
+        }
+
+        fun seekWav(wavPath: String, sec: Double) {
+            if (playingPath == wavPath) {
+                audioPlayer.seekTo(sec)
+                playPosSec = sec
             }
         }
 
@@ -119,7 +176,7 @@ fun VoinalyzerApp(
                     val report = withContext(Dispatchers.Default) {
                         val now = currentTimeMillis()
                         val id = "rep_$now"
-                        val wavPath = if (saveWav) {
+                        val wavPath = if (saveWav && !asCustomReference) {
                             PlatformStorage.saveRecordingWav(id, WavCodec.encodeMonoPcm16(samples, sr))
                         } else null
                         VoiceAnalyzer.analyzeFull(
@@ -169,7 +226,7 @@ fun VoinalyzerApp(
                             samples = decoded.samples,
                             sr = decoded.sampleRate,
                             label = if (asCustomReference) "参考 · $cleanName" else cleanName,
-                            saveWav = false,
+                            saveWav = !asCustomReference,
                             asCustomReference = asCustomReference,
                         )
                     } catch (t: Throwable) {
@@ -181,6 +238,11 @@ fun VoinalyzerApp(
         }
 
         fun startMic(recordBuffer: Boolean, onStarted: () -> Unit) {
+            if (isAudioPlaying) {
+                audioPlayer.stop()
+                isAudioPlaying = false
+                playingPath = null
+            }
             requestMicPermission { granted ->
                 if (!granted) {
                     toast("未授权麦克风")
@@ -437,12 +499,18 @@ fun VoinalyzerApp(
                         onImportWav = { importWav(false) },
                         onImportReference = { importWav(true) },
                         onDemo = { kind, title ->
-                            runOfflineAnalysis(VoiceAnalyzer.synthesizeTestVoice(kind, 44100), 44100, title, saveWav = false)
+                            runOfflineAnalysis(VoiceAnalyzer.synthesizeTestVoice(kind, 44100), 44100, title, saveWav = true)
                         },
                     )
 
                     AppTab.REPORT -> ReportScreen(
                         report = currentReport,
+                        playingPath = playingPath,
+                        isAudioPlaying = isAudioPlaying,
+                        playPosSec = playPosSec,
+                        playDurSec = playDurSec,
+                        onTogglePlay = ::togglePlayWav,
+                        onSeek = ::seekWav,
                         onGoGuided = { activeTab = AppTab.GUIDED },
                     )
 
@@ -452,6 +520,9 @@ fun VoinalyzerApp(
                         compareAId = compareAId,
                         compareBId = compareBId,
                         target = target,
+                        playingPath = playingPath,
+                        isAudioPlaying = isAudioPlaying,
+                        onTogglePlay = ::togglePlayWav,
                         onViewReport = { id ->
                             if (fullReports.containsKey(id)) {
                                 selectedReportId = id
@@ -858,9 +929,22 @@ private fun GuidedScreen(
     }
 }
 
+private fun formatClock(sec: Double): String {
+    val total = sec.coerceAtLeast(0.0).roundToInt()
+    val m = total / 60
+    val s = total % 60
+    return "$m:${if (s < 10) "0$s" else "$s"}"
+}
+
 @Composable
 private fun ReportScreen(
     report: VoiceReport?,
+    playingPath: String?,
+    isAudioPlaying: Boolean,
+    playPosSec: Double,
+    playDurSec: Double,
+    onTogglePlay: (String) -> Unit,
+    onSeek: (String, Double) -> Unit,
     onGoGuided: () -> Unit,
 ) {
     val c = LedgerColors
@@ -915,6 +999,63 @@ private fun ReportScreen(
                         StatPill(report.fullness.labelZh.substringBefore(" "), highlighted = report.fullness.quadrant.startsWith("balanced"))
                         report.advanced.overallFeminineTendency?.let {
                             StatPill("听感 ${it.roundToInt()}%")
+                        }
+                    }
+
+                    // Quiet Ledger Audio Playback Bar
+                    val wavPath = report.savedWavPath
+                    if (!wavPath.isNullOrBlank()) {
+                        val isThisActive = playingPath == wavPath
+                        val isThisPlaying = isThisActive && isAudioPlaying
+                        val totalDur = if (isThisActive && playDurSec > 0.0) playDurSec else report.quality.durationSec
+                        val curPos = if (isThisActive) playPosSec.coerceIn(0.0, totalDur.coerceAtLeast(0.1)) else 0.0
+                        Surface(
+                            shape = CircleShape,
+                            color = c.plateSubtle,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 6.dp, end = 14.dp, top = 5.dp, bottom = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = c.inkBlue,
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onTogglePlay(wavPath) },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            if (isThisPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                            contentDescription = if (isThisPlaying) "暂停" else "播放",
+                                            tint = c.onInkBlue,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                }
+                                Slider(
+                                    value = curPos.toFloat(),
+                                    onValueChange = { newSec ->
+                                        if (!isThisActive) onTogglePlay(wavPath)
+                                        onSeek(wavPath, newSec.toDouble())
+                                    },
+                                    valueRange = 0f..totalDur.coerceAtLeast(0.1).toFloat(),
+                                    modifier = Modifier.weight(1f).height(28.dp),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = c.inkBlue,
+                                        activeTrackColor = c.inkBlue,
+                                        inactiveTrackColor = c.hairline,
+                                    ),
+                                )
+                                Text(
+                                    "${formatClock(curPos)} / ${formatClock(totalDur)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = c.inkSecondary,
+                                )
+                            }
                         }
                     }
                 }
@@ -1015,6 +1156,9 @@ private fun HistoryScreen(
     compareAId: String?,
     compareBId: String?,
     target: TargetRanges,
+    playingPath: String?,
+    isAudioPlaying: Boolean,
+    onTogglePlay: (String) -> Unit,
     onViewReport: (String) -> Unit,
     onSelectA: (String) -> Unit,
     onSelectB: (String) -> Unit,
@@ -1079,7 +1223,31 @@ private fun HistoryScreen(
                                     color = c.inkSecondary,
                                 )
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                val wavPath = rep.savedWavPath
+                                if (!wavPath.isNullOrBlank()) {
+                                    val playingThis = playingPath == wavPath && isAudioPlaying
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (playingThis) c.inkBlue else c.plateSubtle,
+                                        modifier = Modifier
+                                            .size(30.dp)
+                                            .clip(CircleShape)
+                                            .clickable { onTogglePlay(wavPath) },
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                if (playingThis) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                                contentDescription = null,
+                                                tint = if (playingThis) c.onInkBlue else c.inkSecondary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
                                 Surface(
                                     shape = CircleShape,
                                     color = if (isA) c.rose else c.plateSubtle,
